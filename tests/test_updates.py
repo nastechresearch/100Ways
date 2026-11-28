@@ -248,6 +248,9 @@ from hundredways.updates import (
     _BUNDLED_LEG_MARKERS,
     _BUNDLED_WORKFLOW_EDITS,
     _BUNDLED_WORKFLOW_REL,
+    _BUNDLED_UNSIGNED_LEGS_OLD_3,
+    _BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED,
+    _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED,
     _reconcile_desktop_release_leg_guards,
     _reconcile_termux_apt_flat_feed,
     _reconcile_github_pages_release_plane,
@@ -1209,6 +1212,28 @@ def test_desktop_release_leg_guards_stops_when_a_leg_moved(tmp_path):
 
     with pytest.raises(DesktopReleaseLegAnchorError, match="not all"):
         _reconcile_desktop_release_leg_guards(str(candidate))
+
+
+def test_desktop_release_leg_guards_apply_the_ruamel_wrapped_macos_recorder(tmp_path):
+    """Upstream wrapped the macOS recorder in the pinned ruamel interpreter.
+
+    The guard must carry the unsigned-leg policy onto that new shape, not fail
+    half-applied because one of its anchors went stale.
+    """
+    candidate = tmp_path / "candidate"
+    path = candidate.joinpath(*_BUNDLED_WORKFLOW_REL.split("/"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = BUNDLED_TIP_WORKFLOW.read_text(encoding="utf-8")
+    assert text.count(_BUNDLED_UNSIGNED_LEGS_OLD_3) == 1
+    text = text.replace(_BUNDLED_UNSIGNED_LEGS_OLD_3, _BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED, 1)
+    path.write_text(text, encoding="utf-8")
+
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == [_BUNDLED_WORKFLOW_REL]
+    updated = path.read_text(encoding="utf-8")
+    assert _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED in updated
+    for _label, marker in _BUNDLED_LEG_MARKERS:
+        assert marker in updated
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
 
 
 def test_desktop_release_leg_guards_stops_when_the_workflow_moves(tmp_path):

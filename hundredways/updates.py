@@ -5412,6 +5412,38 @@ _BUNDLED_UNSIGNED_LEGS_NEW_3 = (
     '          python -m scripts.releases.handoff stage --channel-request "$RUNNER_TEMP/channel-request.json" \\\n'
     '            --name "$TARGET" --root "$root" "${args[@]}"\n'
 )
+# Upstream 34d02b4eae wrapped the macOS recorder in the pinned ruamel.yaml
+# interpreter. The fork still has to gate that recorder on SKIP_SIGNED and stage
+# the bytes with a handoff whose include list omits metadata when unsigned, so
+# the moved layout needs its own anchor paired with the same fork post-image.
+_BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED = """\
+        run: |
+          root="$GITHUB_WORKSPACE/apps/desktop/release"
+          python -m scripts.ci.python_packages ruamel.yaml==0.18.17 -- \\
+            -m scripts.bundles.release_artifacts record --platform macos --arch "${TARGET##*-}" \\
+            --root "$root" --commit "$RELEASE_COMMIT" --channel-request "$RUNNER_TEMP/channel-request.json" \\
+            --out "$root/metadata-macos-${TARGET##*-}.json"
+          python -m scripts.releases.handoff stage --channel-request "$RUNNER_TEMP/channel-request.json" \\
+            --name "$TARGET" --root "$root" --include '*.dmg' --include '*.zip' --include '*.blockmap' --include 'metadata-*.json'
+"""
+_BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED = """\
+          SKIP_SIGNED: ${{ inputs.skip-signed }}
+        run: |
+          root="$GITHUB_WORKSPACE/apps/desktop/release"
+          args=(--include '*.dmg' --include '*.zip' --include '*.blockmap')
+          # Same contract as the tag branch below: the row records a Developer ID
+          # team read out of the notarized signature, so an unsigned channel leg
+          # stages its bytes and writes no row.
+          if [ "$SKIP_SIGNED" != true ]; then
+            python -m scripts.ci.python_packages ruamel.yaml==0.18.17 -- \\
+              -m scripts.bundles.release_artifacts record --platform macos --arch "${TARGET##*-}" \\
+              --root "$root" --commit "$RELEASE_COMMIT" --channel-request "$RUNNER_TEMP/channel-request.json" \\
+              --out "$root/metadata-macos-${TARGET##*-}.json"
+            args+=(--include 'metadata-*.json')
+          fi
+          python -m scripts.releases.handoff stage --channel-request "$RUNNER_TEMP/channel-request.json" \\
+            --name "$TARGET" --root "$root" "${args[@]}"
+"""
 _BUNDLED_UNSIGNED_LEGS_OLD_4 = """\
         # The feed input stays in the tag archive until the leg and its smoke pass.
         run: |
@@ -5618,6 +5650,9 @@ _BUNDLED_WORKFLOW_EDITS = (
 _BUNDLED_MOVED_LEG_EDITS = {
     _BUNDLED_UNSIGNED_BUILD_OLD_1: (
         (_BUNDLED_UNSIGNED_BUILD_OLD_1_MOVED, _BUNDLED_UNSIGNED_BUILD_NEW_1_MOVED),
+    ),
+    _BUNDLED_UNSIGNED_LEGS_OLD_3: (
+        (_BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED, _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED),
     ),
     _BUNDLED_UNSIGNED_LEGS_OLD_4: (
         (_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED, _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED),
