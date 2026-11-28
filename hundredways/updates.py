@@ -7434,7 +7434,18 @@ def _reconcile_python_slow_runner_wait_budgets(dst: str) -> list[str]:
     rel = "tests/scripts/desktop_update/test_desktop_update_windows_marker.py"
     text = _reconcile_budget_read(dst, rel)
     if text is not None:
-        updated = text.replace("timeout=60", "timeout=180").replace(
+        # Upstream's new A1-owner scan (Nov 2026) uses a 120 s PowerShell CIM
+        # scan; the fork's 4-core runner needs the same 2x headroom as ``_run``
+        # (120 -> 240).  The trailing ``candidates = []`` makes the anchor
+        # unique in this file and keeps the rewrite a fixed point.
+        scan_anchor = (
+            "        capture_output=True, text=True, timeout=120, check=True,\n"
+            "    ).stdout.splitlines()\n"
+            "    candidates = []\n"
+        )
+        updated = text.replace(scan_anchor, scan_anchor.replace(
+            "timeout=120", "timeout=240"))
+        updated = updated.replace("timeout=60", "timeout=180").replace(
             "timeout: int = 120)",
             "timeout: int = 240)",
         )
@@ -10918,6 +10929,22 @@ _UPSTREAM_AUTHORITATIVE_TESTS = (
     "tests/scripts/test_check_agents_md_size.py",
 )
 
+#: Release-plane files whose collided region belongs to the branded upstream
+#: candidate, because the fork's copy is an older branded snapshot: dropping
+#: the upstream side would drop a correctness fix users download (the sealed
+#: payload's eol/bridge handling, the Windows marker's live-owner pick).  The
+#: fork's brand and its slow-runner budgets live in the candidate already, so
+#: taking the hunk's branded side keeps both; fail-closed everywhere else.
+_UPSTREAM_AUTHORITATIVE_RELEASE_PLANE: dict[str, tuple[str, ...]] = {
+    "scripts/bundles/payload.py": (
+        "SNAPSHOT_RUNTIME_TREES", "core.autocrlf=false", "nastech-archive-",
+    ),
+    "tests/scripts/desktop_update/test_desktop_update_windows_marker.py": (
+        "_live_protected_owner", "start_time_readable",
+        "nastech-update-in-progress",
+    ),
+}
+
 
 def _resolve_hunks_taking_fork(text: str) -> tuple[str, bool]:
     """Replace every conflict hunk with the fork's side of it.
@@ -11015,6 +11042,30 @@ def _resolve_collision_taking_branded_test(ours: str, theirs: str, rel: str) -> 
         for name in ("ROOT_MAX_CHARS", "CHAIN_MAX_CHARS")
     ):
         return None
+    return ours
+
+
+def _resolve_collision_taking_branded_release_plane(
+    ours: str, theirs: str, rel: str, rules: BrandingRules) -> str | None:
+    """Take the branded side of a known upstream-correctness collision.
+
+    ``ours`` is the candidate the tables already produced, so the fork's brand
+    and slow-runner budgets are in it; the fork's stale copy must not win this
+    hunk.  Every guard is fail-closed: only the two named paths, only while the
+    candidate still carries the upstream anchors and is a brand fixed point,
+    and never when the fork holds a test the branded text lacks.
+    """
+    anchors = _UPSTREAM_AUTHORITATIVE_RELEASE_PLANE.get(rel)
+    if anchors is None or not all(anchor in ours for anchor in anchors):
+        return None
+    if rules.transform_text(ours) != ours:
+        return None
+    if not _test_function_names(theirs) <= _test_function_names(ours):
+        return None
+    # Whole-file, not per-hunk: the fork's stale copy also rewrote ``snapshot``
+    # to inline ``git archive`` where upstream now calls its helper.  Taking
+    # only the conflict hunk would leave the restored helpers dead and would
+    # still skip the eol flags / bridge re-archive the helper performs.
     return ours
 
 
@@ -11202,6 +11253,10 @@ def _merge_fork_edits_resolved(base: str, ours: str, theirs: str, rel: str,
     branded = _resolve_collision_taking_branded_test(ours, theirs, rel)
     if branded is not None:
         return branded, False
+    branded_plane = _resolve_collision_taking_branded_release_plane(
+        ours, theirs, rel, rules)
+    if branded_plane is not None:
+        return branded_plane, False
     return merged, True
 
 

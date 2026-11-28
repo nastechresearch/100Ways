@@ -12392,3 +12392,69 @@ def test_reconcile_installer_script_e2e_quiescence(tmp_path):
     assert "wait_for_update_quiescence" in updated
     assert "checkout_lock_held" in updated
     assert _reconcile_installer_script_e2e_quiescence(str(candidate)) == 0
+
+
+def test_payload_collision_keeps_the_branded_upstream_payload(tmp_path):
+    """A stale fork copy must not drop upstream's eol/bridge correctness fix."""
+    rel = "scripts/bundles/payload.py"
+    base = (
+        "SNAPSHOT_RUNTIME_TREES = ()\n\n\ndef _archive():\n"
+        "    CALL = ['git', 'archive']\n\n\ndef snapshot():\n    _archive()\n"
+    )
+    upstream = (
+        "SNAPSHOT = 1\nSNAPSHOT_RUNTIME_TREES = ('scripts/whatsapp-bridge',)\n\n\n"
+        "def _archive():\n"
+        "    CALL = ['git', '-c', 'core.autocrlf=false', 'archive']\n\n"
+        "def snapshot():\n"
+        "    with TemporaryDirectory(prefix='nastech-archive-'):\n        _archive()\n"
+    )
+    fork = (
+        "SNAPSHOT = 1\nSNAPSHOT_RUNTIME_TREES = ()\n\n\ndef _archive():\n"
+        "    CALL = ['git', 'archive', '--fork-only']\n\n\ndef snapshot():\n    _archive()\n"
+    )
+    assert _merge_fork_edits(base, upstream, fork)[1] is True
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+    reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
+    text = (Path(dst) / rel).read_text()
+    assert text == upstream
+    assert "core.autocrlf=false" in text and "nastech-archive-" in text
+    assert "--fork-only" not in text
+
+
+def _marker_collision_text(timeout, extra=""):
+    return (
+        "MARKER = '.nastech-update-in-progress'\n\n\ndef _protected_pid():\n"
+        "    out = subprocess.run(\n        ['powershell', '-Command', 'rows'],\n"
+        f"        capture_output=True, text=True, timeout={timeout}, check=True,\n"
+        "    ).stdout.splitlines()\n    candidates = []\n" + extra
+        + "\n\ndef test_owner():\n    pass\n"
+    )
+
+
+def test_marker_collision_keeps_upstream_owner_pick_and_fork_budget(tmp_path):
+    """Upstream's live-owner pick lands, with the fork's runner headroom."""
+    rel = "tests/scripts/desktop_update/test_desktop_update_windows_marker.py"
+    base = _marker_collision_text(60)
+    upstream = _marker_collision_text(
+        120, "\n\ndef _live_protected_owner():\n    pass  # start_time_readable\n")
+    fork = _marker_collision_text(180)
+    assert _merge_fork_edits(base, upstream, fork)[1] is True
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+    reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
+    text = (Path(dst) / rel).read_text()
+    assert "_live_protected_owner" in text and "start_time_readable" in text
+    assert "nastech-update-in-progress" in text
+    assert "timeout=240, check=True" in text and "timeout=120, check=True" not in text
+
+
+def test_marker_budget_resolution_stays_fail_closed_for_a_fork_test(tmp_path):
+    """A future fork-only test must still stop the sync."""
+    rel = "tests/scripts/desktop_update/test_desktop_update_windows_marker.py"
+    base = _marker_collision_text(60)
+    upstream = _marker_collision_text(
+        120, "\n\ndef _live_protected_owner():\n    pass  # start_time_readable\n")
+    fork = _marker_collision_text(180) + "\n\ndef test_fork_only_regression():\n    pass\n"
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+    with pytest.raises(ForkDivergenceMergeError) as excinfo:
+        reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
+    assert rel in str(excinfo.value)
