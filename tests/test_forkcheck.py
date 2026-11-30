@@ -201,6 +201,30 @@ def test_preserve_fork_files_copies_allowlisted_fork_local_content(tmp_path):
     assert retired_fork_files(str(fork), str(upstream), rules) == ["local.md"]
 
 
+def test_preserve_keeps_fork_only_regression_tests_for_local_release_fixes(tmp_path):
+    """Branded updates must not delete the tests that prove our fork fixes work.
+
+    PR #244 removed all three of these fork-local tests, including the canary
+    gate-skip regression added by PR #259, because they had no allowlist entry.
+    """
+    rules = BrandingRules()
+    rels = (
+        "tests/pm/test_wire_write_resilience.py",
+        "tests/scripts/test_canary_gate_skips.py",
+        "tests/test_wait_diagnostics.py",
+    )
+    upstream = _tree(tmp_path / "upstream", {"hermes_cli/main.py": "x\n"})
+    fork_files = {rel: f"# fork regression\nVALUE = {i}\n" for i, rel in enumerate(rels)}
+    fork = _tree(tmp_path / "fork", fork_files)
+    branded = _tree(tmp_path / "branded", {})
+    preserved = preserve_fork_files(str(fork), str(branded), str(upstream), rules)
+
+    assert set(preserved) == set(rels)
+    assert retired_fork_files(str(fork), str(upstream), rules) == []
+    for rel in rels:
+        assert (tmp_path / "branded" / rel).read_text() == fork_files[rel]
+
+
 def test_collision_safe_contributor_alias_is_relocated_without_duplicate(tmp_path):
     rules = BrandingRules()
     upstream = _tree(tmp_path / "upstream", {

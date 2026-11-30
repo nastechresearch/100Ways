@@ -511,6 +511,14 @@ FORK_PRESERVE_ALLOWLIST: tuple[str, ...] = (
     "tests/scripts/test_release_channel_store.py",
     "tests/scripts/test_release_ghpages.py",
     "tests/scripts/test_termux_release_apt.py",
+    # Regression tests for fork-only release/e2e fixes (PRs #254-#259).  They
+    # have no upstream twin, so without an explicit allowlist entry the
+    # preserve stage retires them and a branded update PR silently deletes the
+    # proof that those fixes work.  Verified against PR #244, which removes
+    # all three (+0/-98, +0/-144, +0/-25) before this entry existed.
+    "tests/pm/test_wire_write_resilience.py",
+    "tests/scripts/test_canary_gate_skips.py",
+    "tests/test_wait_diagnostics.py",
     "apps/desktop/electron/update-rebuild.ts",
     "apps/desktop/electron/update-rebuild.test.ts",
     "apps/desktop/electron/update-relaunch.ts",
