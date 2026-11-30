@@ -10947,50 +10947,6 @@ _UPSTREAM_AUTHORITATIVE_RELEASE_PLANE: dict[str, tuple[str, ...]] = {
     ),
 }
 
-#: Collisions whose *conflict hunk* belongs to the fork, with the upstream
-#: correctness that landed outside that hunk named as a survival condition.
-#: The merge already unions every non-conflicting region, so taking the fork's
-#: side of the hunk does not drop upstream's other work -- but only while the
-#: anchors below are still present in the result.  Anything not named here
-#: stays fail-closed.
-#:
-#: Verified against baseline d7333962, upstream tip and fork main (2026-11-30):
-#: ``job_groups.py`` -- the fork deleted ``DIAGNOSTIC_JOBS``/``gating_jobs``
-#: (no caller remains anywhere in fork main), while upstream only added two
-#: smoke jobs to that dead set; ``sequencer.py`` -- the fork deleted the
-#: claim-tag head-recovery helpers, while upstream separately added the R2
-#: request budget that must survive the union.
-_FORK_PREFERRED_HUNK_FILES: dict[str, tuple[str, ...]] = {
-    "scripts/releases/job_groups.py": (),
-    "scripts/releases/sequencer.py": (
-        "RECONCILE_R2_BUDGET_SECONDS", "r2.time_budget(",
-    ),
-}
-
-#: Proof that the fork's side of a fork-preferred collision really is a
-#: deletion of dead code, not a stale edit that would silently undo upstream.
-_FORK_DELETION_PROOFS: dict[str, tuple[str, ...]] = {
-    "scripts/releases/job_groups.py": ("def gating_jobs(", "DIAGNOSTIC_JOBS ="),
-}
-
-#: Collisions whose conflict hunk belongs to the branded upstream candidate.
-#: The anchors prove the candidate really carries upstream's added tests before
-#: its side of the hunk is allowed to win; the fork's own test functions are
-#: unioned in by the merge outside the hunk and are checked below, so a
-#: fork-only regression test is never dropped by taking this side.
-#:
-#: Verified against baseline d7333962, upstream tip and fork main
-#: (2026-11-30): upstream added the copy-object/time-budget tests to
-#: ``test_release_r2.py`` while the fork's older copy removed them; the fork's
-#: ``test_public_reads_of_plus_tagged_keys_use_the_raw_path`` sits outside the
-#: hunk and survives the three-way union.
-_BRAND_PREFERRED_HUNK_FILES: dict[str, tuple[str, ...]] = {
-    "tests/scripts/test_release_r2.py": (
-        "def test_copy_object_sends_signed_server_side_copy_and_verifies_destination(",
-        "def test_time_budget_aborts_stalled_signed_request_and_stream_without_oversleeping(",
-    ),
-}
-
 
 def _resolve_hunks_taking_fork(text: str) -> tuple[str, bool]:
     """Replace every conflict hunk with the fork's side of it.
@@ -11021,37 +10977,6 @@ def _resolve_hunks_taking_fork(text: str) -> tuple[str, bool]:
             out.extend(lines[index:])
             return "".join(out), True
         out.extend(lines[separator + 1:end])
-        index = end + 1
-    return "".join(out), False
-
-
-def _resolve_hunks_taking_ours(text: str) -> tuple[str, bool]:
-    """Replace every conflict hunk with the branded candidate's side of it.
-
-    Mirror of :func:`_resolve_hunks_taking_fork` for
-    :data:`_BRAND_PREFERRED_HUNK_FILES`: unlike a whole-file take, this keeps
-    everything the three-way merge unioned around the hunk -- including tests
-    only the fork wrote.  ``True`` means the text was not the well-formed
-    three-way output ``git merge-file`` produces.
-    """
-    lines = text.splitlines(keepends=True)
-    out: list[str] = []
-    index = 0
-    while index < len(lines):
-        if not lines[index].startswith("<<<<<<<"):
-            out.append(lines[index])
-            index += 1
-            continue
-        separator = index + 1
-        while separator < len(lines) and not lines[separator].startswith("======="):
-            separator += 1
-        end = separator + 1
-        while end < len(lines) and not lines[end].startswith(">>>>>>>"):
-            end += 1
-        if separator >= len(lines) or end >= len(lines):
-            out.extend(lines[index:])
-            return "".join(out), True
-        out.extend(lines[index + 1:separator])
         index = end + 1
     return "".join(out), False
 
@@ -11323,27 +11248,6 @@ def _merge_fork_edits_resolved(base: str, ours: str, theirs: str, rel: str,
     if rel in _FORK_PREFERRED_DIVERGENCE_FILES:
         resolved, conflicted = _resolve_hunks_taking_fork(merged)
         if not conflicted:
-            return resolved, False
-    fork_hunk_anchors = _FORK_PREFERRED_HUNK_FILES.get(rel)
-    if fork_hunk_anchors is not None and all(anchor in ours for anchor in fork_hunk_anchors):
-        deletion_proof = _FORK_DELETION_PROOFS.get(rel, ())
-        if all(anchor not in theirs for anchor in deletion_proof):
-            resolved, conflicted = _resolve_hunks_taking_fork(merged)
-            if (not conflicted
-                    and all(anchor in resolved for anchor in fork_hunk_anchors)
-                    and rules.transform_text(resolved) == resolved):
-                try:
-                    ast.parse(resolved)
-                except SyntaxError:
-                    pass
-                else:
-                    return resolved, False
-    brand_hunk_anchors = _BRAND_PREFERRED_HUNK_FILES.get(rel)
-    if brand_hunk_anchors is not None and all(anchor in ours for anchor in brand_hunk_anchors):
-        resolved, conflicted = _resolve_hunks_taking_ours(merged)
-        if (not conflicted
-                and rules.transform_text(resolved) == resolved
-                and _test_function_names(theirs) <= _test_function_names(resolved)):
             return resolved, False
     retry = _retry_from_branded(base, ours, theirs, upstream_src, rel, rules)
     if retry is not None:

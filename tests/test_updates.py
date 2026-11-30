@@ -155,7 +155,6 @@ from hundredways.updates import (
     _reconcile_fork_release_divergence,
     ForkDivergenceMergeError,
     _merge_fork_edits,
-    _merge_fork_edits_resolved,
     _resolve_import_conflict_hunks,
     _resolve_collision_taking_branded_test,
     _reconcile_pnpm_ui_integrity,
@@ -12476,89 +12475,3 @@ def test_handoff_r2_pinned_read_keeps_upstreams_request_budget(tmp_path):
     read = read[:read.index("\n\ndef read_public_receipt(")]
     assert "conn = _connection(url, timeout=_effective_timeout(60.0))" in read
     assert "conn = _connection(url, timeout=60.0)" not in read
-
-
-def test_job_groups_collision_takes_the_forks_dead_helper_removal(tmp_path):
-    """Upstream's smoke-job addition to a set the fork deleted must not win."""
-    rel = "scripts/releases/job_groups.py"
-    base = (
-        'DIAGNOSTIC_JOBS = frozenset({"build-linux-x64"})\n\n\n'
-        "def gating_jobs(names):\n    return names\n"
-    )
-    upstream = (
-        'DIAGNOSTIC_JOBS = frozenset({"build-linux-x64", "smoke-linux-x64"})\n\n\n'
-        "def gating_jobs(names):\n    return names\n"
-    )
-    fork = ""
-    assert _merge_fork_edits(base, upstream, fork)[1] is True
-    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
-    fixed, unresolved = _reconcile_fork_release_divergence(
-        dst, fork_root=fork_root, upstream_src=hermes)
-    assert rel in fixed and rel not in unresolved
-    assert (Path(dst) / rel).read_text() == fork
-
-
-def test_sequencer_collision_keeps_upstreams_r2_budget_outside_the_hunk(tmp_path):
-    """The fork's claim-plane deletion wins its hunk but not upstream's budget."""
-    rel = "scripts/releases/sequencer.py"
-    base = (
-        "A = 1\n\n\ndef _recovery():\n    return 1\n\n\nEND = 2\n"
-    )
-    upstream = (
-        "A = 1\nRECONCILE_R2_BUDGET_SECONDS = 300.0\n"
-        'BUDGET_NOTE = "r2.time_budget("\n\n\ndef _recovery():\n'
-        "    return 1  # upstream touched this\n\n\nEND = 2\n"
-    )
-    fork = "A = 1\n\n\nEND = 2\n"
-    assert _merge_fork_edits(base, upstream, fork)[1] is True
-    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
-    fixed, unresolved = _reconcile_fork_release_divergence(
-        dst, fork_root=fork_root, upstream_src=hermes)
-    assert rel in fixed and rel not in unresolved
-    text = (Path(dst) / rel).read_text()
-    assert "RECONCILE_R2_BUDGET_SECONDS" in text and "r2.time_budget(" in text
-    assert "_recovery" not in text
-    compile(text, rel, "exec")
-
-
-def test_release_r2_collision_keeps_upstream_tests_and_fork_regression(tmp_path):
-    """Taking the branded hunk must not drop a test only the fork wrote."""
-    rel = "tests/scripts/test_release_r2.py"
-    base = (
-        "def test_a():\n    pass\n\n\ndef test_b():\n    pass\n\n\nEND = 1\n"
-    )
-    upstream = (
-        "def test_copy_object_sends_signed_server_side_copy_and_verifies_destination():\n"
-        "    pass\n\n\n"
-        "def test_time_budget_aborts_stalled_signed_request_and_stream_without_oversleeping():\n"
-        "    pass\n\n\n"
-        "def test_a():\n    pass\n\n\ndef test_b():\n    pass  # upstream fixed this\n\n\nEND = 1\n"
-    )
-    # The fork-only regression sits outside the conflict hunk, exactly as
-    # ``test_public_reads_of_plus_tagged_keys_use_the_raw_path`` does upstream.
-    fork = (
-        "def test_a():\n    pass\n\n\nEND = 1\n\n\n"
-        "def test_fork_only_regression():\n    pass\n"
-    )
-    assert _merge_fork_edits(base, upstream, fork)[1] is True
-    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
-    fixed, unresolved = _reconcile_fork_release_divergence(
-        dst, fork_root=fork_root, upstream_src=hermes)
-    assert rel in fixed and rel not in unresolved
-    text = (Path(dst) / rel).read_text()
-    assert "test_copy_object_sends_signed_server_side_copy_and_verifies_destination" in text
-    assert "test_time_budget_aborts_stalled_signed_request_and_stream_without_oversleeping" in text
-    assert "def test_fork_only_regression(" in text
-
-
-def test_release_r2_hunk_resolution_fails_closed_without_upstream_anchors(tmp_path):
-    """A candidate lacking upstream's added tests is not a branded side to prefer."""
-    rel = "tests/scripts/test_release_r2.py"
-    base = "def test_a():\n    pass\n\n\ndef test_b():\n    pass\n"
-    stale = "def test_a():\n    pass\n\n\ndef test_b():\n    pass  # stale\n"
-    fork = "def test_a():\n    pass\n"
-    merged, conflict = _merge_fork_edits(base, stale, fork)
-    assert conflict is True
-    resolved, still = _merge_fork_edits_resolved(
-        base, stale, fork, rel, "", BrandingRules())
-    assert still is True and resolved == merged
