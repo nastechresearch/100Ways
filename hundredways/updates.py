@@ -5979,7 +5979,7 @@ _HANDOFF_R2_OLD_1 = """\
 def read_public_receipt(base: str, key: str) -> dict:
     url = public_artifact_url(base, key)
     parsed = urlparse(url)
-    conn = _connection(url, timeout=60.0)
+    conn = _connection(url, timeout=_effective_timeout(60.0))
     try:
         conn.request('GET', parsed.path)
         response = conn.getresponse()
@@ -6003,7 +6003,7 @@ def read_public_text(base: str, key: str) -> str:
     """
     url = public_artifact_url(base, key)
     parsed = urlparse(url)
-    conn = _connection(url, timeout=60.0)
+    conn = _connection(url, timeout=_effective_timeout(60.0))
     try:
         conn.request('GET', parsed.path)
         response = conn.getresponse()
@@ -6275,9 +6275,11 @@ _HANDOFF_SMOKE_TEST_NEW_7 = """\
     result = shell_step(tmp_path, None, '', '', fetch_env, script=script, store=release_store)
 """
 _HANDOFF_SMOKE_TEST_OLD_8 = """\
+    assert not any(file.name.startswith('Store-') for file in selected.parent.iterdir())
     assert all(method == 'GET' and 'Authorization' not in headers for method, _, headers in r2_server.requests)
 """
 _HANDOFF_SMOKE_TEST_NEW_8 = """\
+    assert not any(file.name.startswith('Store-') for file in selected.parent.iterdir())
     # The fetch consulted the store, and consulted it as a reader: nothing was
     # staged, replaced or deleted by a leg that only came for its package.
     reads = release_store.calls()[before:]

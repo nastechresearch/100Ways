@@ -12458,3 +12458,20 @@ def test_marker_budget_resolution_stays_fail_closed_for_a_fork_test(tmp_path):
     with pytest.raises(ForkDivergenceMergeError) as excinfo:
         reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
     assert rel in str(excinfo.value)
+
+
+def test_handoff_r2_pinned_read_keeps_upstreams_request_budget(tmp_path):
+    """The public handoff read must not drop upstream's per-request time budget.
+
+    Upstream moved ``read_public_receipt`` from a literal 60 s socket timeout to
+    ``_effective_timeout(60.0)``.  The fork's ``read_public_text`` is derived from
+    that function, so its replacement must carry the new call or a release run
+    would wait past the budget a caller already spent on the same request.
+    """
+    candidate = _handoff_plane_tree(tmp_path)
+    assert _reconcile_github_release_handoff_plane(str(candidate))
+    text = (candidate / _HANDOFF_R2_REL).read_text(encoding="utf-8")
+    read = text[text.index("def read_public_text("):]
+    read = read[:read.index("\n\ndef read_public_receipt(")]
+    assert "conn = _connection(url, timeout=_effective_timeout(60.0))" in read
+    assert "conn = _connection(url, timeout=60.0)" not in read
