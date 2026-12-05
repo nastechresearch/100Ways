@@ -767,6 +767,23 @@ def test_runner_labels_normalize_to_standard_hosted():
     assert "macos-14-xlarge-core" in out
 
 
+def test_trailing_arm_runner_label_keeps_arm64():
+    # Upstream moved the arm suffix after ``core``; the old regex consumed only
+    # ``...-16-core`` and left an invalid ``windows-latest-arm`` label behind.
+    rules = BrandingRules()
+    text = (
+        "runs-on: windows-latest-16-core-arm\n"
+        "runner: windows-latest-16-core-arm\n"
+        "runs-on: ubuntu-latest-16-core-arm\n"
+    )
+    out = rules.transform_text(text)
+    assert "runs-on: windows-11-arm\n" in out
+    assert "runner: windows-11-arm\n" in out
+    assert "runs-on: ubuntu-24.04-arm\n" in out
+    assert "windows-latest-arm" not in out
+    assert rules.transform_text(out) == out
+
+
 def test_arm_windows_runner_keeps_arm64():
     # An arm64 Windows row is an architecture requirement. Landing it on the
     # x64 image builds a win32-x64 payload inside a win32-arm64 package, which

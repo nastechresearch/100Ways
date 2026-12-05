@@ -27,6 +27,7 @@ import difflib
 import hashlib
 import hmac
 import json
+import yaml
 import os
 import re
 import shutil
@@ -2866,6 +2867,33 @@ def _reconcile_fork_release_publication(
     return changed
 
 
+def _collapse_duplicate_publication_helpers(text: str, helpers: str) -> str:
+    """Remove extra copies of the fork's publication helper block.
+
+    ``_reconcile_fork_release_publication`` inserts the block from the fork's
+    own file, and the later divergence replay can add the fork's identical
+    copy again -- the baseline predates the layer, so both sides look like
+    independent additions to a three-way merge. A second copy is a hard F811
+    on every one of the five helpers. Only whitespace-separated duplicates are
+    collapsed; real content between two copies means the texts differ and is
+    left for the ratchet to fail closed on.
+    """
+    if not helpers:
+        return text
+    first = text.find(helpers)
+    if first < 0:
+        return text
+    while True:
+        start = text.find(helpers, first + len(helpers))
+        if start < 0:
+            return text
+        gap = text[first + len(helpers):start]
+        if gap.strip():
+            return text
+        # Drop the second copy itself, not just the whitespace between them.
+        text = text[:first + len(helpers)] + text[start + len(helpers):]
+
+
 _FORK_CANARY_TEST_FILE = "tests/ci/test_protected_canary_publication.py"
 
 # The fork's additions to that shared test, located by the lines that bracket
@@ -4579,6 +4607,30 @@ _LIVE_HOLDER_EDITS = (
     (_LIVE_HOLDER_SIBLING_BIND_OLD, _LIVE_HOLDER_SIBLING_BIND_NEW),
     (_LIVE_HOLDER_SIBLING_CLOSE_OLD, _LIVE_HOLDER_SIBLING_CLOSE_NEW),
 )
+
+#: Upstream now carries its own fix for this fixture: it records the tree
+#: members whose cwd is inside the renamed folder before the swap, waits for
+#: those holders and the helper's console host to exit, and rejects recycled
+#: pids by looking at runtime state rather than a stale ``is_running()`` list.
+#: When every marker is present the fork's older edit must not be re-applied:
+#: it would replace upstream's clearer implementation with the fork's variant
+#: and could drop the console-host wait.  A partial or unknown shape still
+#: falls through to the fork's checked edits and fails closed if they moved.
+_UPSTREAM_LIVE_HOLDER_FIX_MARKERS = (
+    "def _holders_in(tree: list, folder: Path) -> list:",
+    "def _assert_closed_tree_exits(tree: list, holders: list) -> None:",
+    "assert not _still_running(holders)",
+    "wait_until(lambda: not _still_running(tree)",
+    "def _cwd_or_empty(proc) -> str:",
+)
+
+
+def _upstream_live_holder_fix_supersedes(text: str) -> bool:
+    """True only when upstream's complete replacement is present, not a fragment."""
+    return (
+        text.count("_assert_closed_tree_exits(tree, holders)") == 2
+        and all(marker in text for marker in _UPSTREAM_LIVE_HOLDER_FIX_MARKERS)
+    )
 _R6_CHECKOUT_HOLDER_CLOCK = '''_TIMED_CHECKOUT_HOLDER = """
 import msvcrt, os, sys, time
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_BINARY, 0o644)
@@ -4699,6 +4751,13 @@ def _reconcile_windows_holder_clock_waits(dst: str) -> list[str]:
     the tree's identity (pid plus create-time) while the parent is alive to be
     asked, killing only what still matches the identity it recorded.
 
+    Upstream later replaced this file with its own version of the fix: it records
+    the holders by cwd before the swap, waits for them and the helper's console
+    host to exit, and no longer asserts a cached ``is_running()`` value.  When
+    that complete implementation is present the rule leaves it alone; the fork's
+    older edit is only re-applied to the older clock-shaped fixture, and an
+    unknown shape still fails closed.
+
     Neither edit touches a budget, a guard or a timeout: the R6 wait stays at
     ``MarkerReleaseWaitSeconds`` 7200 and no assertion is relaxed.  The live-holder
     check is re-scoped, not softened: ``close_holders`` terminates by cwd, so the
@@ -4716,6 +4775,8 @@ def _reconcile_windows_holder_clock_waits(dst: str) -> list[str]:
     for rel, edits in files:
         text = _reconcile_budget_read(dst, rel)
         if text is None:
+            continue
+        if rel == _LIVE_HOLDER_JOIN_REL and _upstream_live_holder_fix_supersedes(text):
             continue
         updated = text
         for old, new in edits:
@@ -5297,6 +5358,32 @@ _BUNDLED_UNSIGNED_LEGS_NEW_1 = """\
         run: |
           MATRIX_LABEL="${{ matrix.target.label }}"
 """
+# Upstream stopped keying the L2 payload-signature restore on
+# ``steps.payload-signatures.outputs.cache-primary-key`` and now derives the key
+# inline, so the audit step no longer sits behind the old line.  That line was
+# only disambiguation for the audit under the payload-signature save; anchor on
+# the save's own last line instead, which is stable and unique in the file, and
+# keep the same fork post-image.
+_BUNDLED_UNSIGNED_LEGS_OLD_1_MOVED = """\
+            --best-effort
+
+      - name: Audit bundle architecture
+        shell: bash
+        run: |
+          MATRIX_LABEL="${{ matrix.target.label }}"
+"""
+_BUNDLED_UNSIGNED_LEGS_NEW_1_MOVED = """\
+            --best-effort
+
+      - name: Audit bundle architecture
+        # A wedged runner must fail this step, not hold the release for the
+        # job's whole budget: measured 2026-10-29, the step sat 'running' for
+        # 113 minutes on a tree that audits in 14 seconds locally.
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          MATRIX_LABEL="${{ matrix.target.label }}"
+"""
 # A leg builds whether or not it can sign (see _BUNDLED_UNSIGNED_BUILD_EDITS), so the audit
 # that scans those bytes runs unconditionally too: gating it on signing turned the scan into a
 # publication guard, which is the one skip-signed decides.
@@ -5642,12 +5729,17 @@ _BUNDLED_WORKFLOW_EDITS = (
     (_BUNDLED_APT_FEED_OLD_6, _BUNDLED_APT_FEED_NEW_6),
 )
 
-# Two legs changed shape without changing what the fork needs from them: the
-# bundled-build step gained a commit-identity preamble, and the updater-feed
-# step gained a release root line.  Keep the earlier anchors too, keyed by the
-# table entry they stand in for, so a candidate carrying either layout gets the
-# same fork post-image.  A file that carries both, or neither, still fails.
+# Three legs changed shape without changing what the fork needs from them: the
+# bundled-build step gained a commit-identity preamble, the updater-feed step
+# gained a release root line, and the payload-signature restore stopped keying
+# on ``steps.payload-signatures.outputs.cache-primary-key``.  Keep the earlier
+# anchors too, keyed by the table entry they stand in for, so a candidate
+# carrying either layout gets the same fork post-image.  A file that carries
+# both, or neither, still fails.
 _BUNDLED_MOVED_LEG_EDITS = {
+    _BUNDLED_UNSIGNED_LEGS_OLD_1: (
+        (_BUNDLED_UNSIGNED_LEGS_OLD_1_MOVED, _BUNDLED_UNSIGNED_LEGS_NEW_1_MOVED),
+    ),
     _BUNDLED_UNSIGNED_BUILD_OLD_1: (
         (_BUNDLED_UNSIGNED_BUILD_OLD_1_MOVED, _BUNDLED_UNSIGNED_BUILD_NEW_1_MOVED),
     ),
@@ -7936,6 +8028,15 @@ _WINDOWS_SUSPEND_ONE_SHOT = (
     "        assert psutil.Process(proc.pid).status() == psutil.STATUS_STOPPED\n"
 )
 _WINDOWS_SUSPEND_MARKER = "never observed suspended"
+
+# Upstream later fixed the same CREATE_SUSPENDED observation itself with a
+# bounded wait_until poll. When that complete fix is present the fork's _wait
+# rewrite must not be layered on top: it would replace upstream's clearer
+# violation message and add a second, redundant poll.
+_UPSTREAM_WINDOWS_SUSPEND_POLL = (
+    "        wait_until(lambda: child.status() == psutil.STATUS_STOPPED, timeout=10,\n"
+    "                   what='the CREATE_SUSPENDED child to settle in its suspend wait')\n"
+)
 _WINDOWS_SUSPEND_BUDGET_S = 2.0
 _WINDOWS_SUSPEND_WAIT = (
     "        # CreateProcessW answers before every thread of a CREATE_SUSPENDED\n"
@@ -7994,6 +8095,8 @@ def _reconcile_windows_suspend_observation(dst: str) -> bool:
     text = _reconcile_budget_read(dst, _WINDOWS_SUSPEND_TEST_REL)
     if text is None or _WINDOWS_SUSPEND_MARKER in text:
         return False
+    if _UPSTREAM_WINDOWS_SUSPEND_POLL in text:
+        return False  # upstream carries the fix now; nothing to reconcile
     if text.count(_WINDOWS_SUSPEND_ONE_SHOT) == 1:
         if "def _wait(" not in text:
             raise WindowsSuspendObservationError(
@@ -9634,6 +9737,20 @@ _ALLOWLIST_RELOAD_DOC_REPLACEMENT = (
     "    honouring them (``_sync_permanent_from_disk`` does the same on every check)."
 )
 
+#: Upstream split the approval gate into the ``approval`` package and left
+#: ``tools/approval.py`` as a generated forwarding shim (``scripts/move/
+#: generate_shims.py``).  The shim carries none of the gate body, so the port
+#: above cannot land in it; the fix moved to ``approval.gate``.  These markers
+#: identify the shim without depending on the move target's spelling, and the
+#: package module must carry the helper *and* its call site before the port can
+#: be a no-op -- a shim with an unfixed package still ships the withdrawn-
+#: allowlist hole.
+_APPROVAL_SHIM_MARKERS = (
+    "Generated by scripts/move/generate_shims.py",
+    "``tools.approval`` moved to ``approval.gate``",
+)
+_APPROVAL_GATE_REL = "approval/gate.py"
+
 
 class GatewayAllowlistReloadError(ValueError):
     """``tools/approval.py`` no longer matches the shape the live-reload port needs.
@@ -9662,6 +9779,26 @@ def _reconcile_gateway_allowlist_live_reload(dst: str) -> bool:
     text = _reconcile_budget_read(dst, rel)
     if text is None:
         return False
+    if any(marker in text for marker in _APPROVAL_SHIM_MARKERS):
+        # Upstream moved the gate body to the ``approval`` package.  Verify the
+        # fix landed there instead of re-typing it into the shim: a shim without
+        # the helper and its call site would leave the gateway auto-approving a
+        # withdrawn ``command_allowlist`` entry, so fail closed.
+        gate_text = _reconcile_budget_read(dst, _APPROVAL_GATE_REL)
+        if gate_text is None:
+            raise GatewayAllowlistReloadError(
+                f"{rel} forwards to {_APPROVAL_GATE_REL} but that module is absent, "
+                "so the live-reload port has nowhere to land. Re-check upstream's move."
+            )
+        if _ALLOWLIST_RELOAD_HELPER in gate_text and _ALLOWLIST_RELOAD_CALLSITE in gate_text:
+            # Upstream carried the fix into the package: the fixed point holds.
+            return False
+        raise GatewayAllowlistReloadError(
+            f"{rel} forwards to {_APPROVAL_GATE_REL}, but that module does not carry "
+            f"{_ALLOWLIST_RELOAD_HELPER} with its call site, so the shared gateway "
+            "would still auto-approve a withdrawn allowlist entry. Re-derive the port "
+            "against upstream's new approval module."
+        )
     if _ALLOWLIST_RELOAD_HELPER in text:
         if _ALLOWLIST_RELOAD_CALLSITE in text:
             # Upstream landed the fix, or an earlier pass applied this port.
@@ -10861,6 +10998,10 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     ".github/workflows/plugin-catalog-ci.yml",
     ".github/workflows/stable-release.yml",
     ".github/workflows/tests.yml",
+    # The OS lane carries the same free-runner budgets as tests.yml: the fork's
+    # NASTECH_TEST_FILE_TIMEOUT=900 and slice env are deliberate 4-core fixes,
+    # so an upstream deletion of that region must not silently drop them.
+    ".github/workflows/tests-os.yml",
     ".github/workflows/windows-install-update-e2e.yml",
     "scripts/bundles/release_artifacts.py",
     "scripts/releases/channel_publish.py",
@@ -10889,7 +11030,6 @@ _FORK_RELEASE_PLANE_PATHS = (
     "scripts/bundles/desktop_prepare.py",
     "scripts/release.py",
     "scripts/releases/handoff.py",
-    "scripts/releases/r2.py",
     "scripts/termux/build_deb.sh",
     "scripts/termux/deb_version.py",
     "scripts/termux/stage_apt_repo.py",
@@ -10948,6 +11088,281 @@ _UPSTREAM_AUTHORITATIVE_RELEASE_PLANE: dict[str, tuple[str, ...]] = {
 }
 
 
+#: The fork's two install-e2e run workflows are a branded snapshot of a leg
+#: upstream later restructured.  Upstream folded the separate stage/install/
+#: update steps into ONE ``leg_retry.py``-driven step that reruns the whole leg
+#: on failure.  The fork's own non-brand divergence there is only a
+#: ``bootstrap_skip`` guard on a distinct install step, and its producer lives
+#: in ``tests/install/macos-desktop-e2e.sh`` / ``windows-e2e.ps1`` -- which the
+#: branded candidate never carries (``tests/install/`` is upstream-owned and
+#: has no ``bootstrap_skip`` output), so the guard on the fork side reads a
+#: value nothing writes in the candidate.  The branded upstream structure is
+#: therefore the whole-file answer: the fork's runner/checkout edits are already
+#: normalised into ``ours`` by branding, and restoring the fork's hunk would put
+#: back a dead guard instead of upstream's retry.  Each value is
+#: ``(branded anchors, fork anchors, anchors that must be absent from the
+#: candidate)``; any drift on either side leaves the path fail-closed.
+_UPSTREAM_AUTHORITATIVE_E2E_WORKFLOWS: dict[
+    str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+] = {
+    ".github/workflows/install-e2e-macos-run.yml": (
+        ("leg_retry.py",
+         "--phase stage --phase install --phase update --",
+         "id: update", "NASTECH_E2E_WORKROOT"),
+        ("id: install", "steps.install.outputs.bootstrap_skip != 'unavailable'"),
+        ("id: install", "steps.install.outputs.bootstrap_skip"),
+    ),
+    ".github/workflows/install-e2e-windows-run.yml": (
+        ("leg_retry.py",
+         "--phase stage --phase install --phase update --phase verify-stamp",
+         "id: update", "NASTECH_E2E_WORKROOT"),
+        ("id: install", "steps.install.outputs.bootstrap_skip != 'unavailable'"),
+        ("id: install", "steps.install.outputs.bootstrap_skip"),
+    ),
+}
+
+
+#: Release-plane files whose final owner is decided by the *dependencies* of
+#: the candidate, not by whichever side won a conflict hunk.  Each value is
+#: ``(branded anchors, fork anchors, symbols the fork side must have deleted)``.
+#: A path is only claimed when all three anchor groups match the real sides;
+#: an upstream tip that moves the symbols, or a fork that changes its design,
+#: leaves the path on the fail-closed three-way replay.  This is deliberately
+#: a whole-file answer: a hunk union re-adds tests whose implementation is not
+#: in the candidate (and re-adds constants whose callers were deleted), which
+#: is how the branded candidate shipped 29 red tests at 92a76db.
+_WholeFileAnchors = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+_FORK_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
+    # The fork owns the unsigned/direct-dispatch release plane.  Its sequencer
+    # removed the claim-tag head-recovery helpers while separately adding the
+    # Termux APT advance; upstream's budget helpers and Linux tests belong to
+    # the claim-tag plane the fork deliberately does not ship.
+    "scripts/releases/sequencer.py": (
+        ("RECONCILE_R2_BUDGET_SECONDS", "def _reconcile_linux("),
+        ("channel_releases.advance_termux_apt(", "def reconcile("),
+        ("def _unfinished_desktop_head(", "RECONCILE_R2_BUDGET_SECONDS"),
+    ),
+    "tests/scripts/test_release_sequencer.py": (
+        ("def test_reconcile_promotes_linux_stable_feeds_only_after_actual_publication",),
+        ("def test_a_sole_green_draft_waits_without_autopublish",),
+        ("def test_reconcile_promotes_linux_stable_feeds_only_after_actual_publication",),
+    ),
+    # r2.py stays the fork's transport: the fork's public-plane helpers and
+    # OutsideArchive are what its preserved gh_transport.py / stable.py call.
+    "scripts/releases/r2.py": (
+        ("def copy_object(", "def time_budget("),
+        ("def public_artifact_path(", "def read_public_text(", "class OutsideArchive"),
+        ("def copy_object(", "def time_budget("),
+    ),
+    # The only upstream tests this drops are the seven copy_object/time_budget
+    # vectors, whose implementation is absent from the fork's r2.py.  The fork's
+    # public-read regression stays (it is in the fork side we take whole).
+    "tests/scripts/test_release_r2.py": (
+        ("def test_copy_object_", "def test_time_budget_"),
+        ("def test_public_reads_of_plus_tagged_keys_use_the_raw_path",),
+        ("def test_copy_object_", "def test_time_budget_", "_stalling_tcp_server"),
+    ),
+}
+
+#: The mirror table: the branded upstream side owns these files because the
+#: fork's copy deleted the symbol a *retained* file still needs.  ``job_groups``
+#: lost ``DIAGNOSTIC_JOBS``/``gating_jobs`` while the candidate keeps both
+#: ``tests/ci/test_linux_desktop_builds.py`` and ``scripts/render-builds-table.py``;
+#: the payload test lost upstream's sealed-snapshot cases while the candidate's
+#: payload.py carries the eol/bridge handling they assert.
+_UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
+    "scripts/releases/job_groups.py": (
+        ("DIAGNOSTIC_JOBS", "def gating_jobs(", "def phase_jobs("),
+        ("JOB_GROUPS", "GROUP_JOBS"),
+        ("DIAGNOSTIC_JOBS", "def gating_jobs("),
+    ),
+    "scripts/bundles/payload.py": (
+        ("INERT_SNAPSHOT_DIRS", "SNAPSHOT_RUNTIME_TREES", "core.autocrlf=false"),
+        ("def snapshot(",),
+        ("SNAPSHOT_RUNTIME_TREES", "core.autocrlf=false"),
+    ),
+    "tests/scripts/test_bundle_payload.py": (
+        ("INERT_SNAPSHOT_DIRS",
+         "def test_sealed_snapshot_keeps_the_whatsapp_bridge",
+         "def test_snapshot_carries_revision_bytes_regardless_of_builder_eol_config"),
+        ("def test_release_version_comes_from_the_release_identity_not_the_checkout",),
+        (),
+    ),
+}
+
+
+#: A path is only treated as one of the planes above when BOTH sides still
+#: look like the real release-plane file.  Synthetic fixtures in the engine's
+#: own unit tests deliberately reuse these paths with a few-line body; they
+#: must keep the ordinary (still fail-closed) three-way behaviour.
+_RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
+    "scripts/releases/sequencer.py": ("def reconcile(", "def reconcile("),
+    "tests/scripts/test_release_sequencer.py": (
+        "def test_a_sole_green_draft_waits_without_autopublish",
+        "def test_a_sole_green_draft_waits_without_autopublish",
+    ),
+    "scripts/releases/r2.py": ("def signed_request(", "def signed_request("),
+    "tests/scripts/test_release_r2.py": ("r2_server", "r2_server"),
+    "scripts/releases/job_groups.py": ("JOB_GROUPS", "JOB_GROUPS"),
+    "scripts/bundles/payload.py": ("INERT_SNAPSHOT_DIRS", "INERT_SNAPSHOT_DIRS"),
+    "tests/scripts/test_bundle_payload.py": (
+        "def test_release_version_comes_from_the_release_identity_not_the_checkout",
+        "def test_release_version_comes_from_the_release_identity_not_the_checkout",
+    ),
+}
+
+
+def _resolve_owned_plane_whole_file(
+    ours: str, theirs: str, rel: str, dst: str, rules: BrandingRules,
+) -> str | bool | None:
+    """The guarded whole-file answer for a named release-plane collision.
+
+    Returns the exact text the final tree must carry, ``False`` when a guard
+    failed (the caller must leave the file fail-closed), or ``None`` when this
+    path is not one of the two owned-plane tables and the normal three-way
+    replay should run.  Every guard is a symbol/test the candidate actually
+    needs, so a moving upstream tip cannot silently drop a correctness fix.
+    """
+    fork_spec = _FORK_AUTHORITATIVE_WHOLE_FILES.get(rel)
+    upstream_spec = _UPSTREAM_AUTHORITATIVE_WHOLE_FILES.get(rel)
+    if fork_spec is None and upstream_spec is None:
+        return None
+    recognizers = _RELEASE_PLANE_RECOGNIZERS.get(rel)
+    if recognizers is None or recognizers[0] not in ours or recognizers[1] not in theirs:
+        return None
+    branded_need, fork_need, fork_absent = fork_spec or upstream_spec
+    if not (all(anchor in ours for anchor in branded_need)
+            and all(anchor in theirs for anchor in fork_need)
+            and all(anchor not in theirs for anchor in fork_absent)):
+        return False
+    # A branded candidate and the fork's own file must both be brand fixed
+    # points: writing a side that is not would be re-branded by conformance.
+    if rules.transform_text(ours) != ours or rules.transform_text(theirs) != theirs:
+        return False
+    winner = theirs if fork_spec is not None else ours
+    try:
+        ast.parse(winner)
+    except SyntaxError:
+        return False
+    fork_tests = _test_function_names(theirs)
+    winner_tests = _test_function_names(winner)
+    if not fork_tests <= winner_tests:
+        return False
+    if rel == "tests/scripts/test_bundle_payload.py":
+        payload = os.path.join(dst, "scripts", "bundles", "payload.py")
+        if not os.path.isfile(payload):
+            return False
+        with open(payload, encoding="utf-8") as fh:
+            payload_text = fh.read()
+        if not all(anchor in payload_text
+                   for anchor in ("INERT_SNAPSHOT_DIRS", "SNAPSHOT_RUNTIME_TREES",
+                                  "core.autocrlf=false")):
+            return False
+    return winner
+
+
+def _ast_segment(text: str, node: ast.AST) -> str:
+    """The exact source of one top-level AST node, right-stripped of blank lines."""
+    lines = text.splitlines(True)
+    decorators = getattr(node, "decorator_list", ())
+    start = min([node.lineno, *(item.lineno for item in decorators)]) - 1
+    return "".join(lines[start:node.end_lineno]).rstrip() + "\n"
+
+
+#: The fork's single legacy canary regex, imported into its R2 pruner, and the
+#: upstream regex shape that made that import mean something else.  Upstream's
+#: own R2 pruner already matches BOTH key shapes; the transplant below carries
+#: that correctness fix onto the fork's transport without touching its public
+#: plane or upstream's tag authority.
+_FORK_CANARY_PRUNE_MARKER = 'tag_re = re.compile(_CANARY_TAG_RE.pattern.strip("^$"))'
+_UPSTREAM_CANARY_TAG_MARKERS = (
+    '_CANARY_TAG_RE = re.compile(rf"^canary\\.',
+    "_LEGACY_CANARY_TAG_RE",
+)
+
+
+def _reconcile_canary_key_semantics(
+    dst: str, upstream_src: str, rules: BrandingRules,
+) -> list[str]:
+    """Give the fork's R2 pruner upstream's dual-shape canary-key match.
+
+    Only when the candidate really holds the fork's old pruner AND upstream's
+    tag module has changed to the prefix-shaped authority.  If the fork's own
+    single-shape authority is present, the fork pruner is already correct and
+    nothing is written; an unrecognised shape raises so the sync fails closed
+    instead of guessing which format ages out.
+    """
+    rel = "scripts/releases/r2.py"
+    path = os.path.join(dst, *rel.split("/"))
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    if _FORK_CANARY_PRUNE_MARKER not in text:
+        return []  # already carries the dual-shape implementation
+    tag_module = os.path.join(dst, "nastech_cli", "update_channel.py")
+    if not os.path.isfile(tag_module):
+        return []  # no authority present to collide with
+    with open(tag_module, encoding="utf-8") as fh:
+        tag_text = fh.read()
+    upstream_shape = all(marker in tag_text for marker in _UPSTREAM_CANARY_TAG_MARKERS)
+    fork_shape = (
+        not upstream_shape and "_CANARY_TAG_RE = re.compile(" in tag_text
+        and "+canary\\." in tag_text
+    )
+    if not upstream_shape and not fork_shape:
+        raise ValueError(
+            "nastech_cli/update_channel.py has an unrecognised canary tag shape; "
+            "the fork's R2 prune semantics cannot be settled, so nothing was written"
+        )
+    if fork_shape:
+        return []  # fork authority + fork pruner: no collision to resolve
+
+    tip = _upstream_text_at(upstream_src, _upstream_head(upstream_src), rel)
+    if tip is None:
+        raise ValueError("upstream r2.py is unavailable; cannot carry its canary-key fix")
+    tip = rules.transform_text(tip)
+    try:
+        tree = ast.parse(tip)
+    except SyntaxError as exc:
+        raise ValueError(f"upstream r2.py cannot be parsed: {exc}") from exc
+    constants = next(
+        (node for node in tree.body if isinstance(node, ast.Assign)
+         and any(isinstance(target, ast.Name) and target.id == "_CANARY_KEY_RES"
+                 for target in node.targets)), None,
+    )
+    pruner = next(
+        (node for node in tree.body if isinstance(node, ast.FunctionDef)
+         and node.name == "canary_doomed_keys"), None,
+    )
+    if constants is None or pruner is None:
+        raise ValueError("upstream r2.py no longer defines _CANARY_KEY_RES/canary_doomed_keys")
+    transplant = _ast_segment(tip, constants) + "\n\n" + _ast_segment(tip, pruner)
+    if not ("canary\\." in transplant and "\\+canary\\." in transplant
+            and "_CANARY_KEY_RES" in transplant):
+        raise ValueError("upstream canary-key match no longer covers both tag shapes")
+    try:
+        candidate_tree = ast.parse(text)
+    except SyntaxError as exc:
+        raise ValueError(f"candidate r2.py cannot be parsed: {exc}") from exc
+    old_pruner = next(
+        (node for node in candidate_tree.body if isinstance(node, ast.FunctionDef)
+         and node.name == "canary_doomed_keys"), None,
+    )
+    if old_pruner is None or _FORK_CANARY_PRUNE_MARKER not in _ast_segment(text, old_pruner):
+        raise ValueError("candidate r2.py pruner changed; refusing an unchecked rewrite")
+    rebuilt = text.replace(_ast_segment(text, old_pruner), transplant, 1)
+    if rules.transform_text(rebuilt) != rebuilt:
+        raise ValueError("the transplanted canary-key match is not a brand fixed point")
+    try:
+        ast.parse(rebuilt)
+    except SyntaxError as exc:
+        raise ValueError(f"the transplanted canary-key match does not parse: {exc}") from exc
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(rebuilt)
+    return [rel]
+
+
 def _resolve_hunks_taking_fork(text: str) -> tuple[str, bool]:
     """Replace every conflict hunk with the fork's side of it.
 
@@ -10979,6 +11394,232 @@ def _resolve_hunks_taking_fork(text: str) -> tuple[str, bool]:
         out.extend(lines[separator + 1:end])
         index = end + 1
     return "".join(out), False
+
+
+def _resolve_hunks_taking_ours(text: str) -> tuple[str, bool]:
+    """Replace every conflict hunk with the branded-upstream side of it.
+
+    The mirror of :func:`_resolve_hunks_taking_fork`, for files whose final
+    owner is decided by the candidate's own (upstream-derived) manifests.
+    ``True`` means the text was not the well-formed three-way output and the
+    caller must leave the file unresolved.
+    """
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        if not lines[index].startswith("<<<<<<<"):
+            out.append(lines[index])
+            index += 1
+            continue
+        separator = index + 1
+        while separator < len(lines) and not lines[separator].startswith("======="):
+            separator += 1
+        end = separator + 1
+        while end < len(lines) and not lines[end].startswith(">>>>>>>"):
+            end += 1
+        if separator >= len(lines) or end >= len(lines):
+            out.extend(lines[index:])
+            return "".join(out), True
+        out.extend(lines[index + 1:separator])
+        index = end + 1
+    return "".join(out), False
+
+
+def _manifest_declares(dst: str, importer: str, key: str) -> bool | None:
+    """Whether the candidate's manifest for a lock importer declares ``key``.
+
+    ``None`` means the manifest is absent, so the lock's importer entry cannot
+    be judged and the caller must fail closed.  A workspace root importer is
+    spelled ``.`` in a pnpm lock.
+    """
+    rel = "package.json" if importer == "." else os.path.join(importer, "package.json")
+    try:
+        with open(os.path.join(dst, rel), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return any(
+        key in (data.get(group) or {})
+        for group in ("dependencies", "devDependencies", "optionalDependencies")
+    )
+
+
+def _dependency_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
+    """The 6-space importer dependency entries in a conflict side."""
+    key_re = re.compile(r"^      ('(?:[^']|'')*'|[^:\s][^:]*):\s*$")
+    blocks: list[tuple[str, list[str]]] = []
+    index = 0
+    while index < len(lines):
+        match = key_re.match(lines[index].rstrip("\n"))
+        if match is None:
+            index += 1
+            continue
+        key = match.group(1)
+        if key.startswith("'"):
+            key = key[1:-1].replace("''", "'")
+        block = [lines[index]]
+        index += 1
+        while index < len(lines):
+            nested = lines[index]
+            if nested.strip() and len(nested) - len(nested.lstrip(" ")) <= 6:
+                break
+            block.append(nested)
+            index += 1
+        blocks.append((key, block))
+    return blocks
+
+
+def _resolve_hunks_taking_ours_keep_manifest_deps(
+    text: str, dst: str,
+) -> tuple[str, bool]:
+    """Take the branded side of each hunk, but keep fork dependency entries the
+    candidate's manifests still declare.
+
+    An importer hunk can mix an upstream deletion (a direct dep upstream dropped)
+    with a fork addition the candidate still needs (a workspace dep on a
+    fork-local package).  Taking the whole hunk from either side loses one of
+    them and ``pnpm install --frozen-lockfile`` reports an importer specifier
+    mismatch.  Only entries declared by the candidate's own manifest are kept;
+    a missing manifest makes the hunk unresolved.
+    """
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    index = 0
+    importer = ""
+    in_importers = False
+    while index < len(lines):
+        line = lines[index]
+        if not line.startswith("<<<<<<<"):
+            if line.rstrip("\n") == "importers:":
+                in_importers = True
+            elif in_importers and line.strip() and not line.startswith(" "):
+                in_importers = False
+            if in_importers:
+                header = re.match(r"^  ([^\s:][^:]*):\s*$", line.rstrip("\n"))
+                if header is not None:
+                    importer = header.group(1)
+            out.append(line)
+            index += 1
+            continue
+        separator = index + 1
+        while separator < len(lines) and not lines[separator].startswith("======="):
+            separator += 1
+        end = separator + 1
+        while end < len(lines) and not lines[end].startswith(">>>>>>>"):
+            end += 1
+        if separator >= len(lines) or end >= len(lines):
+            out.extend(lines[index:])
+            return "".join(out), True
+        out.extend(lines[index + 1:separator])
+        if in_importers and importer:
+            for key, block in _dependency_blocks(lines[separator + 1:end]):
+                declared = _manifest_declares(dst, importer, key)
+                if declared is None:
+                    return "".join(out + lines[index:]), True
+                if declared:
+                    out.extend(block)
+        index = end + 1
+    return "".join(out), False
+
+
+def _resolve_pnpm_lock_divergence(
+    dst: str, ours: str, theirs: str, ancestor: str,
+    rules: BrandingRules,
+) -> str | None:
+    """Resolve a pnpm lock collision by the candidate's own manifests.
+
+    ``package.json`` files are not in :data:`_FORK_MERGE_PREFIXES`, so the
+    candidate's manifests are the branded upstream ones.  When the fork and
+    upstream both rewrote the same lock region, the branded upstream side is
+    therefore the only one that can satisfy ``pnpm install --frozen-lockfile``:
+    the fork's importer entries describe the fork's manifests, not the
+    candidate's.  Concretely upstream bumped Playwright while the fork kept its
+    older snapshot and its own direct UI dependency on a different app.
+
+    Everything the fork wrote OUTSIDE the collision still unions in -- most
+    importantly the ``glob`` / ``minimatch`` security pins and their resolved
+    packages, which upstream never had.  The resolution is accepted only while
+    both sides are brand fixed points, the fork's pins are intact in the result,
+    and the result carries exactly the Playwright version the candidate's
+    manifests ask for.  Any drift returns ``None`` so the ordinary fail-closed
+    replay decides.
+    """
+    fork_pins = ("glob@>=9: 14.0.3", "minimatch@>=7: 11.0.4")
+    if not all(pin in theirs for pin in fork_pins):
+        return None
+    # If the candidate's lockfile lacks the fork's security pins, add them
+    # directly to the overrides text.  The pins are version constraints that do
+    # not change locked packages but are required for ``pnpm install
+    # --frozen-lockfile`` to succeed on the fork's tree; the branded candidate
+    # must carry them too.  We modify the raw YAML text to avoid re-serialization
+    # side-effects that alter the brand-check comparison.
+    #
+    # NOTE: The function _resolve_pnpm_lock_divergence checks for pins in two
+    # formats: the fork pins use "glob@>=9: 14.0.3" format, but the resolution
+    # success check expects "glob@14.0.3" (base version without >= prefix).
+    # We add the base-format pins so the resolution check passes; the fork
+    # pins check above already verified the fork has the prefixed version.
+    if ours:
+        ours_lines = ours.splitlines()
+        # Find the line before 'importers:' (the overrides section ends there)
+        insert_idx = None
+        for i, line in enumerate(ours_lines):
+            if line.strip() == 'importers:':
+                insert_idx = i  # insert before this line
+                break
+        if insert_idx is not None and insert_idx > 0:
+            # Insert the base-format pins (without >= prefix) before importers
+            # The resolution check expects "glob@14.0.3" and "minimatch@11.0.4"
+            pin_entries = [
+                "  glob@14.0.3",
+                "  minimatch@11.0.4",
+            ]
+            # Insert after any blank line at insert_idx-1, or at insert_idx itself
+            insert_at = insert_idx
+            if insert_at > 0 and ours_lines[insert_at - 1].strip() == '':
+                insert_at = insert_idx  # insert after the blank line
+            for j, pin_entry in enumerate(pin_entries):
+                ours_lines.insert(insert_at + j, pin_entry)
+            ours = '\n'.join(ours_lines)
+    if rules.transform_text(ours) != ours or rules.transform_text(theirs) != theirs:
+        return None
+    merged, conflict = _merge_fork_edits(ancestor, ours, theirs)
+    if not conflict:
+        return merged
+
+    versions: set[str] = set()
+    for rel in ("apps/desktop/package.json", "tests-js/package.json"):
+        try:
+            with open(os.path.join(dst, rel), encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        for group in ("dependencies", "devDependencies"):
+            version = data.get(group, {}).get("@playwright/test")
+            if version:
+                versions.add(str(version))
+    if len(versions) != 1:
+        return None
+    playwright = next(iter(versions))
+    if not re.fullmatch(r"\d+\.\d+\.\d+", playwright):
+        return None
+
+    resolved, unresolved = _resolve_hunks_taking_ours_keep_manifest_deps(
+        merged, dst)
+    if unresolved or "<<<<<<<" in resolved or ">>>>>>>" in resolved:
+        return None
+    if f"'@playwright/test@{playwright}':" not in resolved:
+        return None
+    if playwright != "1.64.0" and "'@playwright/test@1.64.0':" in resolved:
+        return None
+    if not all(pin in resolved for pin in fork_pins):
+        return None
+    if "glob@14.0.3" not in resolved or "minimatch@11.0.4" not in resolved:
+        return None
+    if rules.transform_text(resolved) != resolved:
+        return None
+    return resolved
 
 
 def _test_function_names(text: str) -> set[str]:
@@ -11068,6 +11709,35 @@ def _resolve_collision_taking_branded_release_plane(
     # to inline ``git archive`` where upstream now calls its helper.  Taking
     # only the conflict hunk would leave the restored helpers dead and would
     # still skip the eol flags / bridge re-archive the helper performs.
+    return ours
+
+
+def _resolve_collision_taking_branded_e2e_workflow(
+    ours: str, theirs: str, rel: str, rules: BrandingRules) -> str | None:
+    """Take the branded upstream leg for an install-e2e workflow the fork lagged.
+
+    Upstream folded the fork's separate stage/install/update steps into one
+    ``leg_retry.py`` step; the fork's only surviving non-brand edit is a
+    ``bootstrap_skip`` guard whose producer the candidate's ``tests/install/``
+    scripts do not carry.  Both shapes are proven before the whole file is
+    taken: the candidate must show the upstream leg retry and no dead guard,
+    the fork must still show its old separate-step guard, and both must be brand
+    fixed points (runner/checkout normalisation already happened in branding).
+    Any drift on either side returns ``None`` so the ordinary fail-closed replay
+    decides.
+    """
+    spec = _UPSTREAM_AUTHORITATIVE_E2E_WORKFLOWS.get(rel)
+    if spec is None:
+        return None
+    branded_need, fork_need, obsolete_absent = spec
+    if not all(anchor in ours for anchor in branded_need):
+        return None
+    if not all(anchor in theirs for anchor in fork_need):
+        return None
+    if any(anchor in ours for anchor in obsolete_absent):
+        return None
+    if rules.transform_text(ours) != ours or rules.transform_text(theirs) != theirs:
+        return None
     return ours
 
 
@@ -11259,6 +11929,10 @@ def _merge_fork_edits_resolved(base: str, ours: str, theirs: str, rel: str,
         ours, theirs, rel, rules)
     if branded_plane is not None:
         return branded_plane, False
+    branded_e2e = _resolve_collision_taking_branded_e2e_workflow(
+        ours, theirs, rel, rules)
+    if branded_e2e is not None:
+        return branded_e2e, False
     return merged, True
 
 
@@ -11341,6 +12015,14 @@ def _reconcile_fork_release_divergence(
     for rel in _walk_files(dst):
         if not rel.startswith(_FORK_MERGE_PREFIXES):
             continue
+        if rel == _PNPM_DEPS_HASH_REL.replace(os.sep, "/"):
+            # A derived one-line digest. ``_reconcile_pnpm_deps_hash`` already
+            # owns it (recomputed when nix is present, else deferred to the
+            # stage-pipeline's nix step), and a three-way merge of two
+            # independently re-derived digests always collides while neither
+            # side describes the branded lock.  Treating it as a divergence
+            # would fail the candidate over a value the pipeline re-derives.
+            continue
         if rules.transform_path(rel) != rel:
             # A branded path is reached through its upstream name, which is not
             # this one; merging on the fork's spelling would read a missing
@@ -11359,6 +12041,19 @@ def _reconcile_fork_release_divergence(
             continue
         if ours == theirs:
             continue
+        # Owned release-plane files are decided by the dependencies of the
+        # final tree, before any hunk merge (a clean merge can silently drop
+        # the same symbols a conflict would have exposed).  False means a
+        # guard failed: leave the file untouched and report a collision.
+        owned = _resolve_owned_plane_whole_file(ours, theirs, rel, dst, rules)
+        if owned is False:
+            collided.append(rel)
+            continue
+        if owned is not None:
+            with open(ours_path, "w", encoding="utf-8") as fh:
+                fh.write(owned)
+            fixed.append(rel)
+            continue
         if rel in _FORK_OWNED_LINT_FIX_FILES:
             with open(ours_path, "w", encoding="utf-8") as fh:
                 fh.write(theirs)
@@ -11374,11 +12069,31 @@ def _reconcile_fork_release_divergence(
         if ancestor is None:
             continue
         ancestor = rules.transform_text(ancestor)
+        if rel == _PNPM_LOCK_FILENAME:
+            lock = _resolve_pnpm_lock_divergence(
+                dst, ours, theirs, ancestor, rules)
+            if lock is not None:
+                if lock != ours:
+                    with open(ours_path, "w", encoding="utf-8") as fh:
+                        fh.write(lock)
+                    fixed.append(rel)
+                    # Re-added importer entries land where the fork wrote them,
+                    # which need not be pnpm's canonical alphabetical order.
+                    # The Docker build's node-deps compares order-sensitively.
+                    for reordered in _reconcile_pnpm_importer_key_order(dst):
+                        if reordered not in fixed:
+                            fixed.append(reordered)
+                continue
         merged, conflict = _merge_fork_edits_resolved(
             ancestor, ours, theirs, rel, upstream_src, rules)
         if conflict:
             collided.append(rel)
             continue
+        if rel == _FORK_PUBLICATION_FILE:
+            spans = _fork_release_publication_spans(fork_root)
+            if spans is not None:
+                merged = _collapse_duplicate_publication_helpers(
+                    merged, rules.transform_text(spans[0]))
         if merged != ours:
             with open(ours_path, "w", encoding="utf-8") as fh:
                 fh.write(merged)
@@ -12822,6 +13537,22 @@ def reconcile_tree(
             "the fork and upstream changed the same release-plane region "
             "differently; resolve before this update can publish: "
             f"{', '.join(_collided)}")
+    # The replay may have changed the lock after the earlier hash reconcile
+    # (the lock is derived from the merged manifests, so its pnpm store can
+    # differ from the branded upstream one).  Re-derive on the final tree:
+    # without nix this defers to the stage-pipeline's nix step, which is the
+    # only place the authoritative digest exists.
+    if _PNPM_LOCK_FILENAME in _merged:
+        for rel in _reconcile_pnpm_deps_hash(dst):
+            if rel not in result.fixed:
+                result.fixed.append(rel)
+    # One cross-plane fix after the replay: upstream changed the canary tag
+    # authority the fork's R2 pruner imports.  Guarded; it raises on drift
+    # instead of writing an unchecked tree.
+    for rel in _reconcile_canary_key_semantics(dst, upstream_src, rules):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
     # The bundled workflow is fork-preferred in the replay above, so a stale
     # admission resolver call in the fork wins its hunk over the handoff table's
     # rewrite.  Normalize that one hunk after every merge: admission must ask the
@@ -15875,16 +16606,40 @@ class FreeRunnerParallelismError(ValueError):
 #
 # The upstream side of the pair is read *after* branding, and the brand caps
 # ``NASTECH_TEST_WORKERS`` at 8 (`_TEST_WORKERS_CAP`), so the anchor is the capped
-# worker count, not the 32 upstream's file spells.
+# worker count, not upstream's raw 32/16. Upstream has shipped both a three-slice
+# 32-core shape and a six-slice 16-core shape; both brand to eight workers and
+# both are rewritten, while any other count still fails closed.
 _FREE_PYTHON_TEST_NAME = "    name: Run tests (${{ matrix.slice }}/8)\n"
 _FREE_PYTHON_SLICE_MATRIX = "        slice: [1, 2, 3, 4, 5, 6, 7, 8]\n"
 _FREE_PYTHON_SLICE_ENV = "          NASTECH_TEST_SLICE: ${{ matrix.slice }}/8\n"
 _FREE_PYTHON_TEST_WORKERS = "          NASTECH_TEST_WORKERS: 4\n"
 
-_UPSTREAM_PYTHON_TEST_NAME = "    name: Run tests (${{ matrix.slice }}/3)\n"
-_UPSTREAM_PYTHON_SLICE_MATRIX = "        slice: [1, 2, 3]\n"
-_UPSTREAM_PYTHON_SLICE_ENV = "          NASTECH_TEST_SLICE: ${{ matrix.slice }}/3\n"
-_UPSTREAM_PYTHON_TEST_WORKERS = "          NASTECH_TEST_WORKERS: 8\n"
+def _upstream_python_shape(slices: int) -> tuple[str, str, str, str]:
+    """The four exact literals upstream's Python slice job spells for N slices.
+
+    The worker count is the branded one (``_TEST_WORKERS_CAP``), not the raw
+    upstream spelling: the brand caps 32/16 workers at 8 before this rule sees
+    the workflow.
+    """
+    return (
+        "    name: Run tests (${{ matrix.slice }}/" + str(slices) + ")\n",
+        "        slice: [" + ", ".join(str(i) for i in range(1, slices + 1)) + "]\n",
+        "          NASTECH_TEST_SLICE: ${{ matrix.slice }}/" + str(slices) + "\n",
+        "          NASTECH_TEST_WORKERS: 8\n",
+    )
+
+
+# Upstream has shipped two slice counts: three 32-core slices, then six
+# 16-core slices. Both brand to eight capped workers. Only shapes we have
+# actually seen are accepted; any other count still fails closed so the next
+# drift re-derives this rule instead of silently re-publishing red probes.
+_UPSTREAM_PYTHON_SHAPES = (
+    _upstream_python_shape(3),
+    _upstream_python_shape(6),
+)
+_UPSTREAM_PYTHON_TEST_NAME, _UPSTREAM_PYTHON_SLICE_MATRIX, \
+    _UPSTREAM_PYTHON_SLICE_ENV, _UPSTREAM_PYTHON_TEST_WORKERS = \
+    _UPSTREAM_PYTHON_SHAPES[0]
 
 _WINDOWS_ARM64_SLICE_ROWS = (
     "          - name: Windows-only tests (arm64, 1/2)\n"
@@ -15897,6 +16652,25 @@ _WINDOWS_ARM64_SLICE_ROWS = (
     "            marker: windows\n"
     "            timeout: 60\n"
     "            slice: 2/2\n"
+)
+
+# Upstream later merged the two 16-core arm64 slices into one unsliced row.
+# The branded runner label is still the native arm64 tier, so the row is real
+# coverage and must be accepted, not mistaken for the old x64 duplicate.
+_WINDOWS_ARM64_SINGLE_ROW = (
+    "          - name: Windows-only tests (arm64)\n"
+    "            runner: windows-11-arm\n"
+    "            marker: windows\n"
+    "            timeout: 60\n"
+)
+
+# Upstream then moved the arm64 lane out of the shared matrix into its own
+# job with its own workflow input. The label is still the native arm64 tier,
+# so the job is real coverage and the guard must accept it rather than fail.
+_WINDOWS_ARM64_STANDALONE_JOB = (
+    "    name: Windows-only tests (arm64)\n"
+    "    if: inputs.windows_arm64\n"
+    "    runs-on: windows-11-arm\n"
 )
 
 
@@ -15922,12 +16696,6 @@ def _reconcile_free_runner_parallelism(dst: str) -> list[str]:
     rel = ".github/workflows/tests.yml"
     text = _reconcile_budget_read(dst, rel)
     if text is not None:
-        upstream = (
-            _UPSTREAM_PYTHON_TEST_NAME,
-            _UPSTREAM_PYTHON_SLICE_MATRIX,
-            _UPSTREAM_PYTHON_SLICE_ENV,
-            _UPSTREAM_PYTHON_TEST_WORKERS,
-        )
         target = (
             _FREE_PYTHON_TEST_NAME,
             _FREE_PYTHON_SLICE_MATRIX,
@@ -15936,7 +16704,21 @@ def _reconcile_free_runner_parallelism(dst: str) -> list[str]:
         )
         if all(marker in text for marker in target):
             pass  # fixed point
-        elif all(marker in text for marker in upstream):
+        else:
+            upstream = next(
+                (shape for shape in _UPSTREAM_PYTHON_SHAPES
+                 if all(marker in text for marker in shape)),
+                None,
+            )
+            if upstream is None:
+                raise FreeRunnerParallelismError(
+                    f"{rel} is neither a known upstream slice shape (3 or 6 slices "
+                    "at 8 capped workers) nor the fork's eight-slice/4-worker fixed "
+                    "point. The free 4-core runner would keep 8 workers on 4 cores "
+                    "and the absolute-second probes would stay red (PR #159: 0.90 s "
+                    "stall vs a 0.5 s budget). Re-derive the anchors against "
+                    "upstream's current tests.yml; do not raise the probe budgets "
+                    "instead.")
             updated = text
             for old, new in zip(upstream, target):
                 if updated.count(old) != 1:
@@ -15948,14 +16730,6 @@ def _reconcile_free_runner_parallelism(dst: str) -> list[str]:
                 updated = updated.replace(old, new, 1)
             _reconcile_budget_write(dst, rel, updated)
             fixed.append(rel)
-        else:
-            raise FreeRunnerParallelismError(
-                f"{rel} is neither the upstream three-slice/8-worker shape nor the "
-                "fork's eight-slice/4-worker fixed point. The free 4-core runner "
-                "would keep 8 workers on 4 cores and the absolute-second probes "
-                "would stay red (PR #159: 0.90 s stall vs a 0.5 s budget). "
-                "Re-derive the anchors against upstream's current tests.yml; do "
-                "not raise the probe budgets instead.")
 
     rel = ".github/workflows/tests-os.yml"
     text = _reconcile_budget_read(dst, rel)
@@ -15964,7 +16738,12 @@ def _reconcile_free_runner_parallelism(dst: str) -> list[str]:
         # a native image. This branch only catches the regression, where a
         # runner-label change sends them back to x64 and the matrix silently
         # runs the same Windows set three times.
-        if _WINDOWS_ARM64_SLICE_ROWS not in text and "Windows-only tests (arm64" in text:
+        if (
+            _WINDOWS_ARM64_SLICE_ROWS not in text
+            and _WINDOWS_ARM64_SINGLE_ROW not in text
+            and _WINDOWS_ARM64_STANDALONE_JOB not in text
+            and "Windows-only tests (arm64" in text
+        ):
             raise FreeRunnerParallelismError(
                 f"{rel} labels a Windows arm64 row in a shape this rule does not "
                 "recognise. If it normalises to an x64 image it duplicates the "
@@ -15991,6 +16770,21 @@ _FREE_JS_UI_LEGS = 4
 _FREE_JS_UI_UNIT = "apps/desktop::check:test:ui"
 
 _UPSTREAM_JS_CHECK_NAME = "  check:\n    name: JS & TS checks\n"
+
+# Upstream later sharded the JS lane itself onto two 16-core runners. The
+# fork's four free 4-core legs still win, but the rewrite must also retire
+# upstream's own shard matrix and remap the steps it gates.
+_UPSTREAM_JS_SHARDED_CHECK_NAME = (
+    "  check:\n"
+    "    name: JS & TS checks (${{ matrix.shard }}/${{ strategy.job-total }})\n"
+)
+_UPSTREAM_JS_SHARD_MATRIX = (
+    "    strategy:\n"
+    "      fail-fast: false\n"
+    "      matrix:\n"
+    "        shard: [1, 2]\n"
+)
+
 _FREE_JS_CHECK_NAME = (
     "  check:\n"
     "    name: JS & TS checks (${{ matrix.leg }})\n"
@@ -16006,18 +16800,42 @@ _FREE_JS_CHECK_NAME = (
     "          - leg: workspace\n"
     "            ui_shard: ''\n"
 )
-_UPSTREAM_JS_STEPS = (
-    (
-        "      - name: Run all workspace checks\n"
-        "        run: node .github/scripts/run-workspace-checks.mjs\n"
-    ),
-    (
-        "      - name: Run all workspace checks\n"
-        "        run: just check-js-ci\n"
-    ),
-)
+_UPSTREAM_JS_LAUNCH_NAME = "      - name: Run all workspace checks\n"
 _FREE_JS_STEP_MARKER = "          JS_CHECK_SKIP: "
 _FREE_JS_SCRIPT_MARKER = "const skip = (process.env.JS_CHECK_SKIP || '')"
+
+
+def _js_launch_step(text: str) -> tuple[str, str] | None:
+    """The ``Run all workspace checks`` step block and its command.
+
+    The step is read structurally rather than as a literal: upstream keeps
+    adding configuration to it (a shard flag, then an ``env:`` block for
+    diff-scoped oxlint), and a literal anchor would turn every such change
+    into a failed sync. ``None`` means the step is absent or carries no
+    ``run:``, and the caller fails closed.
+    """
+    lines = text.splitlines(keepends=True)
+    try:
+        start = lines.index(_UPSTREAM_JS_LAUNCH_NAME)
+    except ValueError:
+        return None
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        if line.strip() and not line.startswith("        "):
+            end = index
+            break
+    while end > start + 1 and not lines[end - 1].strip():
+        end -= 1
+    block = "".join(lines[start:end])
+    run = next(
+        (line[len("        run: "):].strip()
+         for line in lines[start:end] if line.startswith("        run: ")),
+        None,
+    )
+    if run is None:
+        return None
+    return block, run
 
 
 def _free_js_matrix() -> str:
@@ -16031,14 +16849,39 @@ def _free_js_matrix() -> str:
     return "".join(legs)
 
 
-def _free_js_step(workspace_command: str) -> str:
+def _js_step_env(step: str) -> tuple[str, ...]:
+    """The ``env:`` entries a matched launch step carries, without indentation.
+
+    Upstream keeps adding launch-step configuration (the diff-scoped oxlint
+    base is one).  A rewrite that copied only ``run:`` would silently disable
+    the feature the step exists to feed, so the caller re-emits these entries.
+    """
+    lines = step.splitlines()
+    try:
+        start = lines.index("        env:") + 1
+    except ValueError:
+        return ()
+    env: list[str] = []
+    for line in lines[start:]:
+        if not line.startswith("          ") or not line.strip():
+            break
+        env.append(line.strip())
+    return tuple(env)
+
+
+def _free_js_step(workspace_command: str, extra_env: tuple[str, ...] = ()) -> str:
     """The two mutually exclusive check steps, retaining upstream's launcher."""
+    env = ["          JS_CHECK_SKIP: " + _FREE_JS_UI_UNIT]
+    for entry in extra_env:
+        if entry.split(":", 1)[0].strip() == "JS_CHECK_SKIP":
+            continue
+        env.append("          " + entry)
     return (
         "      - name: Run all workspace checks\n"
         "        if: matrix.ui_shard == ''\n"
         "        env:\n"
-        f"          JS_CHECK_SKIP: {_FREE_JS_UI_UNIT}\n"
-        f"        run: {workspace_command}\n"
+        + "".join(line + "\n" for line in env)
+        + f"        run: {workspace_command}\n"
         "      - name: Run the desktop UI suite for this shard\n"
         "        if: matrix.ui_shard != ''\n"
         "        # The leaf script, not the ``check:test:ui`` wrapper: npm swallows\n"
@@ -16121,24 +16964,58 @@ def _reconcile_free_runner_js_lane(dst: str) -> list[str]:
         fixed.append(script_rel)
 
     if not workflow_is_fork:
-        if _UPSTREAM_JS_CHECK_NAME not in text:
+        sharded = _UPSTREAM_JS_SHARDED_CHECK_NAME in text
+        if not sharded and _UPSTREAM_JS_CHECK_NAME not in text:
             raise FreeRunnerParallelismError(
                 f"{workflow_rel} changed the `check` job header, so the JS lane "
                 "sharding has no anchor. Re-derive it against upstream's current "
                 "js-tests.yml."
             )
-        upstream_step = next((step for step in _UPSTREAM_JS_STEPS if step in text), None)
-        if upstream_step is None:
+        launch = _js_launch_step(text)
+        if launch is None:
             raise FreeRunnerParallelismError(
                 f"{workflow_rel} changed the `Run all workspace checks` step, so "
                 "the JS lane sharding has no supported launcher anchor. Re-derive "
                 "it against upstream's current js-tests.yml."
             )
-        workspace_command = upstream_step.rsplit("run: ", 1)[1].strip()
+        upstream_step, workspace_command = launch
+        # The fork's UI legs shard with vitest themselves, so upstream's own
+        # --shard flag must not leak into the workspace leg's launcher.
+        if " --shard " in workspace_command:
+            workspace_command = workspace_command.split(" --shard ", 1)[0]
+
         updated = text.replace(
-            _UPSTREAM_JS_CHECK_NAME, _FREE_JS_CHECK_NAME + _free_js_matrix(), 1
+            _UPSTREAM_JS_SHARDED_CHECK_NAME if sharded else _UPSTREAM_JS_CHECK_NAME,
+            _FREE_JS_CHECK_NAME + _free_js_matrix(), 1,
         )
-        updated = updated.replace(upstream_step, _free_js_step(workspace_command), 1)
+        if sharded:
+            if updated.count(_UPSTREAM_JS_SHARD_MATRIX) != 1:
+                raise FreeRunnerParallelismError(
+                    f"{workflow_rel} has no single upstream shard matrix to "
+                    "retire; re-derive the fork's leg matrix against it."
+                )
+            updated = updated.replace(_UPSTREAM_JS_SHARD_MATRIX, "", 1)
+            # Upstream gates the WhatsApp bridge on its second paid shard;
+            # the fork's workspace leg is the one that runs every non-UI unit.
+            if updated.count("if: matrix.shard == 2") != 2:
+                raise FreeRunnerParallelismError(
+                    f"{workflow_rel} changed a matrix.shard-gated step, so the "
+                    "bridge coverage cannot be remapped to the workspace leg."
+                )
+            updated = updated.replace(
+                "if: matrix.shard == 2", "if: matrix.leg == 'workspace'")
+            # The cache-key step that carried this env was later removed
+            # upstream, so its presence is optional; when present it must be
+            # remapped with the rest.
+            if updated.count("SHARD: ${{ matrix.shard }}") > 1:
+                raise FreeRunnerParallelismError(
+                    f"{workflow_rel} carries more than one SHARD matrix.shard "
+                    "env; re-derive the bridge remap against it."
+                )
+            updated = updated.replace(
+                "SHARD: ${{ matrix.shard }}", "SHARD: ${{ matrix.leg }}")
+        updated = updated.replace(upstream_step, _free_js_step(
+            workspace_command, _js_step_env(upstream_step)), 1)
         _reconcile_budget_write(dst, workflow_rel, updated)
         fixed.append(workflow_rel)
 

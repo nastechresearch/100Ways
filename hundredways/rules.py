@@ -71,8 +71,11 @@ _RUNNER_LABEL_RE = re.compile(
     r"((?:ubuntu|windows|macos)-[a-z0-9.]+"      # base: ubuntu-latest, macos-14, ...
     r"(?:-latest)?)"                              # tolerate ...-latest-NN-core
     r"-(\d+)"
-    r"-(arm-)?"                                   # optional arm variant
-    r"core\b"
+    r"-(?:"                                       # upstream shipped both orders:
+    r"core-(arm)"                                 #   ...-16-core-arm (new), and
+    r"|(arm-)?core"                               #   ...-32-arm-core / ...-96-core
+    r")"
+    r"\b"
 )
 
 # The upstream test workflow is tuned for paid larger runners (initially
@@ -165,7 +168,10 @@ def _normalize_test_timeout(text: str) -> str:
 
 
 def _normalize_runner(match_obj: re.Match) -> str:
-    base, _, arm = match_obj.group(1), match_obj.group(2), match_obj.group(3)
+    base, _, arm = (
+        match_obj.group(1), match_obj.group(2),
+        match_obj.group(3) or match_obj.group(4),
+    )
     if arm:
         # An arm64 label is an architecture requirement, not a size hint: an
         # win32-arm64 job on an x64 host builds a win32-x64 payload and the

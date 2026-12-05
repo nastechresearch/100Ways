@@ -153,10 +153,14 @@ from hundredways.updates import (
     _reconcile_skill_description_hardline,
     _reconcile_skill_docs_order,
     _reconcile_fork_release_divergence,
+    _collapse_duplicate_publication_helpers,
+    _upstream_python_shape,
+    _resolve_owned_plane_whole_file,
     ForkDivergenceMergeError,
     _merge_fork_edits,
     _resolve_import_conflict_hunks,
     _resolve_collision_taking_branded_test,
+    _resolve_hunks_taking_ours_keep_manifest_deps,
     _reconcile_pnpm_ui_integrity,
     _reconcile_pnpm_importer_key_order,
     _reconcile_pnpm_deps_hash,
@@ -225,6 +229,8 @@ from hundredways.updates import (
     WindowsHolderClockWaitError,
     _LIVE_HOLDER_EDITS,
     _LIVE_HOLDER_JOIN_REL,
+    _UPSTREAM_LIVE_HOLDER_FIX_MARKERS,
+    _upstream_live_holder_fix_supersedes,
     _R6_CHECKOUT_HOLDER_CLOCK,
     _R6_CHECKOUT_HOLDER_EVENT,
     _R6_CHECKOUT_HOLDER_REL,
@@ -678,22 +684,23 @@ def test_ci_runner_budgets_inserts_file_timeout_when_e2e_job_already_sets_it(tmp
     assert BrandingRules().transform_text(text) == text
 
 
-def _free_runner_workflow_tree(tmp_path):
+def _free_runner_workflow_tree(tmp_path, slices=3):
     candidate = tmp_path / "candidate"
     wf = candidate / ".github" / "workflows"
     wf.mkdir(parents=True)
+    name, matrix, slice_env, workers = _upstream_python_shape(slices)
     (wf / "tests.yml").write_text(
         "jobs:\n"
         "  test:\n"
-        "    name: Run tests (${{ matrix.slice }}/3)\n"
-        "    strategy:\n"
+        + name
+        + "    strategy:\n"
         "      matrix:\n"
-        "        slice: [1, 2, 3]\n"
-        "    steps:\n"
+        + matrix
+        + "    steps:\n"
         "      - name: Run tests\n"
         "        env:\n"
-        "          NASTECH_TEST_SLICE: ${{ matrix.slice }}/3\n"
-        "          NASTECH_TEST_WORKERS: 8\n",
+        + slice_env
+        + workers,
         encoding="utf-8",
     )
     (wf / "tests-os.yml").write_text(
@@ -738,6 +745,28 @@ def test_free_runner_parallelism_uses_one_worker_per_core(tmp_path):
     assert _reconcile_free_runner_parallelism(str(candidate)) == []
 
 
+@pytest.mark.parametrize("slices", [3, 6])
+def test_free_runner_parallelism_rewrites_every_known_upstream_shape(
+    tmp_path, slices
+):
+    """Upstream moved from three 32-core slices to six 16-core slices."""
+    candidate, wf = _free_runner_workflow_tree(tmp_path, slices)
+    path = wf / "tests.yml"
+
+    changed = _reconcile_free_runner_parallelism(str(candidate))
+
+    assert set(changed) == {".github/workflows/tests.yml"}
+    text = path.read_text(encoding="utf-8")
+    for marker in (
+        "    name: Run tests (${{ matrix.slice }}/8)\n",
+        "        slice: [1, 2, 3, 4, 5, 6, 7, 8]\n",
+        "          NASTECH_TEST_SLICE: ${{ matrix.slice }}/8\n",
+        "          NASTECH_TEST_WORKERS: 4\n",
+    ):
+        assert marker in text
+    assert _reconcile_free_runner_parallelism(str(candidate)) == []
+
+
 def test_free_runner_parallelism_stops_when_arm_rows_land_on_x64(tmp_path):
     """The label must not fall back to the x64 image.
 
@@ -764,6 +793,48 @@ def test_free_runner_parallelism_stops_when_the_python_matrix_moves(tmp_path):
     )
     with pytest.raises(FreeRunnerParallelismError, match="neither"):
         _reconcile_free_runner_parallelism(str(candidate))
+
+
+def test_free_runner_parallelism_accepts_the_merged_arm64_row(tmp_path):
+    """Upstream merged the two arm64 slices into one unsliced native row."""
+    candidate, wf = _free_runner_workflow_tree(tmp_path, slices=6)
+    path = wf / "tests-os.yml"
+    text = path.read_text(encoding="utf-8")
+    start = text.index("          - name: Windows-only tests (arm64, 1/2)\n")
+    end = len(text)
+    path.write_text(
+        text[:start]
+        + "          - name: Windows-only tests (arm64)\n"
+        "            runner: windows-11-arm\n"
+        "            marker: windows\n"
+        "            timeout: 60\n"
+        + text[end:],
+        encoding="utf-8",
+    )
+
+    assert ".github/workflows/tests.yml" in _reconcile_free_runner_parallelism(
+        str(candidate))
+
+
+def test_free_runner_parallelism_accepts_the_standalone_arm64_job(tmp_path):
+    """Upstream then moved arm64 out of the matrix into its own gated job."""
+    candidate, wf = _free_runner_workflow_tree(tmp_path, slices=6)
+    path = wf / "tests-os.yml"
+    text = path.read_text(encoding="utf-8")
+    start = text.index("          - name: Windows-only tests (arm64, 1/2)\n")
+    path.write_text(
+        text[:start]
+        + "  os-tests-win-arm64:\n"
+        "    name: Windows-only tests (arm64)\n"
+        "    if: inputs.windows_arm64\n"
+        "    runs-on: windows-11-arm\n"
+        "    timeout-minutes: 60\n",
+        encoding="utf-8",
+    )
+
+    assert ".github/workflows/tests.yml" in _reconcile_free_runner_parallelism(
+        str(candidate))
+    assert _reconcile_free_runner_parallelism(str(candidate)) == []
 
 
 def test_free_runner_parallelism_stops_when_the_windows_rows_move(tmp_path):
@@ -980,6 +1051,27 @@ def test_windows_holder_clock_waits_become_event_based(tmp_path):
         assert "hermes" not in text.lower() and "nous" not in text.lower()
         assert BrandingRules().transform_text(text) == text
     assert _reconcile_windows_holder_clock_waits(str(candidate)) == []
+
+
+def _upstream_live_holder_text() -> str:
+    """Upstream's replacement fixture, reduced to the markers the rule recognizes."""
+    return (
+        "import psutil\n\n"
+        + "\n".join(_UPSTREAM_LIVE_HOLDER_FIX_MARKERS)
+        + "\n\n_assert_closed_tree_exits(tree, holders)\n"
+        + "_assert_closed_tree_exits(tree, holders)\n"
+    )
+
+
+def test_windows_holder_clock_waits_accept_upstream_live_holder_fix(tmp_path):
+    """Upstream's own cwd-scoped, event-waited fix must not be overwritten by the fork's."""
+    candidate, r6, live = _windows_holder_clock_tree(tmp_path)
+    upstream_live = _upstream_live_holder_text()
+    live.write_text(upstream_live, encoding="utf-8")
+
+    assert _upstream_live_holder_fix_supersedes(upstream_live)
+    assert _reconcile_windows_holder_clock_waits(str(candidate)) == [_R6_CHECKOUT_HOLDER_REL]
+    assert live.read_text(encoding="utf-8") == upstream_live
 
 
 def test_windows_holder_clock_waits_stop_when_the_fixture_moves(tmp_path):
@@ -1774,6 +1866,72 @@ def test_free_runner_js_lane_shards_the_one_long_unit(tmp_path):
     seam = (scripts / "run-workspace-checks.mjs").read_text(encoding="utf-8")
     assert "  return units\n" not in seam
     assert "JS_CHECK_SKIP" in seam
+    assert _reconcile_free_runner_js_lane(str(candidate)) == []
+
+
+def test_free_runner_js_lane_rewrites_upstreams_own_shards(tmp_path):
+    """Upstream moved the JS lane onto two shards; the fork still uses four legs."""
+    candidate, workflows, _scripts = _free_runner_js_lane_tree(tmp_path)
+    path = workflows / "js-tests.yml"
+    text = path.read_text(encoding="utf-8")
+    text = text.replace(
+        "    name: JS & TS checks\n",
+        "    name: JS & TS checks (${{ matrix.shard }}/${{ strategy.job-total }})\n"
+        "    strategy:\n"
+        "      fail-fast: false\n"
+        "      matrix:\n"
+        "        shard: [1, 2]\n",
+    )
+    text = text.replace(
+        "        run: node .github/scripts/run-workspace-checks.mjs\n",
+        '        run: just check-js-ci --shard "${{ matrix.shard }}/${{ strategy.job-total }}"\n'
+        "      - name: Install WhatsApp bridge dependencies\n"
+        "        if: matrix.shard == 2\n"
+        "        run: just js-install-whatsapp-bridge\n"
+        "      - name: Run WhatsApp bridge node tests\n"
+        "        if: matrix.shard == 2\n"
+        "        run: just test-whatsapp-bridge\n"
+        "      - name: Key caches\n"
+        "        env:\n"
+        "          SHARD: ${{ matrix.shard }}\n",
+    )
+    path.write_text(text, encoding="utf-8")
+
+    assert ".github/workflows/js-tests.yml" in _reconcile_free_runner_js_lane(
+        str(candidate))
+
+    out = path.read_text(encoding="utf-8")
+    assert "        shard: [1, 2]\n" not in out
+    assert "name: JS & TS checks (${{ matrix.leg }})\n" in out
+    assert "            ui_shard: 4/4\n" in out
+    assert "if: matrix.leg == 'workspace'\n" in out
+    assert "SHARD: ${{ matrix.leg }}\n" in out
+    assert "        run: just check-js-ci\n" in out
+    assert "matrix.shard" not in out
+    assert _reconcile_free_runner_js_lane(str(candidate)) == []
+
+
+def test_free_runner_js_lane_keeps_the_launch_steps_env(tmp_path):
+    """Upstream added a diff-scoped oxlint base on the launch step's env block."""
+    candidate, workflows, _scripts = _free_runner_js_lane_tree(tmp_path)
+    path = workflows / "js-tests.yml"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "      - name: Run all workspace checks\n"
+            "        run: node .github/scripts/run-workspace-checks.mjs\n",
+            "      - name: Run all workspace checks\n"
+            "        env:\n"
+            "          OXLINT_WARN_BASE: ${{ steps.lint-base.outputs.base }}\n"
+            "        run: node .github/scripts/run-workspace-checks.mjs\n",
+        ),
+        encoding="utf-8",
+    )
+
+    assert _reconcile_free_runner_js_lane(str(candidate)) != []
+
+    out = path.read_text(encoding="utf-8")
+    assert "          JS_CHECK_SKIP: apps/desktop::check:test:ui\n" in out
+    assert '          OXLINT_WARN_BASE: ${{ steps.lint-base.outputs.base }}\n' in out
     assert _reconcile_free_runner_js_lane(str(candidate)) == []
 
 
@@ -2765,6 +2923,20 @@ def test_windows_suspend_observation_polls_for_the_suspended_child(tmp_path):
     # The product guard under it stays upstream's, untouched.
     assert "        assert not marker.exists()\n" in text
     compile(text, path.name, "exec")
+
+
+def test_windows_suspend_observation_leaves_upstreams_own_poll_alone(tmp_path):
+    """Upstream now waits for the suspended state itself; do not layer another poll."""
+    text = _WINDOWS_SUSPEND_TEST_TEXT.replace(
+        "        assert psutil.Process(proc.pid).status() == psutil.STATUS_STOPPED\n",
+        "        child = psutil.Process(proc.pid)\n"
+        "        wait_until(lambda: child.status() == psutil.STATUS_STOPPED, timeout=10,\n"
+        "                   what='the CREATE_SUSPENDED child to settle in its suspend wait')\n",
+    )
+    candidate, path = _windows_suspend_candidate(tmp_path, text=text)
+
+    assert _reconcile_windows_suspend_observation(str(candidate)) is False
+    assert path.read_text(encoding="utf-8") == text
 
 
 def test_windows_suspend_observation_bounds_the_poll_it_adds(tmp_path):
@@ -5938,6 +6110,21 @@ def test_reconcile_telegram_mention_context_lengths(tmp_path):
     assert _reconcile_telegram_mention_context_lengths(str(candidate)) == 0
 
 
+def test_duplicate_publication_helpers_collapse_only_when_whitespace_separated():
+    """Two copies of the fork's helper block are a hard F811 on every helper."""
+    helpers = "def release_assets(root):\n    return []\n"
+    other = "def main():\n    return None\n"
+
+    assert _collapse_duplicate_publication_helpers(
+        "head\n" + helpers + "\n\n\n" + helpers + "\n\n\n" + other,
+        helpers,
+    ) == "head\n" + helpers + "\n\n\n" + other
+
+    # Real content between two copies means the texts differ; do not guess.
+    mixed = "head\n" + helpers + "\n" + other + "\n" + helpers
+    assert _collapse_duplicate_publication_helpers(mixed, helpers) == mixed
+
+
 def test_fork_release_publication_is_reapplied_after_a_sync(tmp_path):
     """A shared release module must keep the fork's publication layer.
 
@@ -7963,6 +8150,66 @@ def test_reconcile_gateway_allowlist_live_reload_flags_a_missing_call_site(tmp_p
         _reconcile_gateway_allowlist_live_reload(str(root))
 
 
+_APPROVAL_SHIM = (
+    'try:  # Generated by scripts/move/generate_shims.py; do not edit.\n'
+    '    """``tools.approval`` moved to ``approval.gate``."""\n'
+    "    pass\n"
+    "finally:\n"
+    "    pass\n"
+)
+
+_APPROVAL_GATE_FIXED = (
+    "def _permanent_set() -> set:\n"
+    "    approved, key = _permanent_approved, \"\"\n"
+    "    _sync_permanent_from_disk(approved, key)\n"
+    "    return approved\n"
+    "\n"
+    "def _sync_permanent_from_disk(approved: set, key: str) -> None:\n"
+    "    return None\n"
+)
+
+_APPROVAL_GATE_UNFIXED = (
+    "def _permanent_set() -> set:\n"
+    "    return _permanent_approved\n"
+)
+
+
+def test_reconcile_gateway_allowlist_live_reload_accepts_upstream_package_move(tmp_path):
+    """Upstream moved the gate to ``approval/gate.py``; the fix there is the fixed point."""
+    root, shim = _port_write(tmp_path, "tools/approval.py", _APPROVAL_SHIM)
+    gate = root / "approval/gate.py"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text(_APPROVAL_GATE_FIXED, encoding="utf-8")
+
+    assert _reconcile_gateway_allowlist_live_reload(str(root)) is False
+    # The shim is not rewritten: upstream owns it, and rewriting it would drop
+    # the forwarding code that keeps ``tools.approval`` importable.
+    assert shim.read_text(encoding="utf-8") == _APPROVAL_SHIM
+    assert gate.read_text(encoding="utf-8") == _APPROVAL_GATE_FIXED
+
+    # Idempotent on a second pass.
+    assert _reconcile_gateway_allowlist_live_reload(str(root)) is False
+
+
+def test_reconcile_gateway_allowlist_live_reload_flags_unfixed_package_move(tmp_path):
+    """A shim whose package module lacks the fix must fail, not ship the hole."""
+    root, _ = _port_write(tmp_path, "tools/approval.py", _APPROVAL_SHIM)
+    gate = root / "approval/gate.py"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text(_APPROVAL_GATE_UNFIXED, encoding="utf-8")
+
+    with pytest.raises(GatewayAllowlistReloadError):
+        _reconcile_gateway_allowlist_live_reload(str(root))
+
+
+def test_reconcile_gateway_allowlist_live_reload_flags_package_move_without_gate(tmp_path):
+    """A shim that points at a module absent from the tree is a broken move."""
+    root, _ = _port_write(tmp_path, "tools/approval.py", _APPROVAL_SHIM)
+
+    with pytest.raises(GatewayAllowlistReloadError):
+        _reconcile_gateway_allowlist_live_reload(str(root))
+
+
 def test_reconcile_gateway_plugin_gate_flags_a_reshaped_file(tmp_path):
     root, _ = _port_write(
         tmp_path, "nastech_cli/web_server.py", "async def _plugin_api_runtime_gate():\n    pass\n"
@@ -9772,6 +10019,57 @@ def test_the_forks_release_fix_survives_upstreams_rewrite_of_the_same_file(tmp_p
     assert 'print("would promote", channel)' in text
 
 
+def test_owned_release_plane_takes_upstream_when_the_fork_dropped_its_symbols(tmp_path):
+    """The candidate may not keep a gated-jobs test whose symbols the fork removed."""
+    rules = BrandingRules()
+    upstream = (
+        "JOB_GROUPS = {}\n"
+        "GROUP_JOBS = {}\n"
+        "DIAGNOSTIC_JOBS = ()\n\n"
+        "def gating_jobs():\n    return ()\n\n"
+        "def phase_jobs():\n    return ()\n"
+    )
+    fork = "JOB_GROUPS = {}\nGROUP_JOBS = {}\n"
+    for text in (upstream, fork):
+        assert rules.transform_text(text) == text
+
+    assert _resolve_owned_plane_whole_file(
+        upstream, fork, "scripts/releases/job_groups.py", str(tmp_path), rules
+    ) == upstream
+
+
+def test_owned_release_plane_takes_fork_when_upstream_still_ships_retired_symbols(tmp_path):
+    """The fork owns the unsigned plane, so its sequencer wins over upstream's claim plane."""
+    rules = BrandingRules()
+    upstream = (
+        "RECONCILE_R2_BUDGET_SECONDS = 1\n\n"
+        "def _reconcile_linux():\n    return None\n\n"
+        "def reconcile():\n    return None\n"
+    )
+    fork = (
+        "def reconcile():\n"
+        "    channel_releases.advance_termux_apt('x')\n"
+        "    return None\n"
+    )
+    for text in (upstream, fork):
+        assert rules.transform_text(text) == text
+
+    assert _resolve_owned_plane_whole_file(
+        upstream, fork, "scripts/releases/sequencer.py", str(tmp_path), rules
+    ) == fork
+
+
+def test_owned_release_plane_stays_fail_closed_when_an_anchor_is_missing(tmp_path):
+    """A moving upstream tip must not let a half-recognised file be claimed."""
+    rules = BrandingRules()
+    upstream = "def reconcile():\n    return None\n"
+    fork = "def reconcile():\n    return None\n"
+
+    assert _resolve_owned_plane_whole_file(
+        upstream, fork, "scripts/releases/sequencer.py", str(tmp_path), rules
+    ) is False
+
+
 @pytest.mark.parametrize(
     "rel,base_text,upstream_text,fork_text,pins",
     [
@@ -9900,6 +10198,421 @@ def test_a_fork_workflow_edit_survives_upstreams_rewrite_of_the_same_job(tmp_pat
     assert "fetch-depth: 0" in text
     assert "permissions:" in text
     assert "contents: write" in text
+
+
+# The install-e2e workflow upstream restructured into one leg_retry step while
+# the fork kept three phases plus a bootstrap_skip guard on a distinct install
+# step.  The guard's producer is absent from the branded candidate's
+# ``tests/install/`` scripts, so the branded upstream leg is the whole-file
+# answer -- but only while both shapes are intact.
+_E2E_MACOS_BASE = """name: install-e2e macos
+
+on:
+  workflow_dispatch:
+
+jobs:
+  leg:
+    runs-on: macos-latest
+    steps:
+      - name: Stage serve repo
+        run: tests/install/macos-desktop-e2e.sh --phase stage
+      - name: Install
+        run: tests/install/macos-desktop-e2e.sh --phase install
+      - name: Update
+        id: update
+        run: tests/install/macos-desktop-e2e.sh --phase update
+"""
+
+_E2E_MACOS_UPSTREAM = """name: install-e2e macos
+
+on:
+  workflow_dispatch:
+
+jobs:
+  leg:
+    runs-on: macos-latest
+    steps:
+      - name: Install via Nastech-Setup.dmg, update
+        id: update
+        run: |
+          work="$NASTECH_E2E_WORKROOT"
+          python3 tests/install/e2e-assets/leg_retry.py \
+            --phase stage --phase install --phase update -- \
+            tests/install/macos-desktop-e2e.sh --phase '{phase}'
+        env:
+          NASTECH_E2E_WORKROOT: ${{ runner.temp }}/nastech-macos-desktop-e2e
+"""
+
+_E2E_MACOS_FORK = """name: install-e2e macos
+
+on:
+  workflow_dispatch:
+
+jobs:
+  leg:
+    runs-on: macos-latest
+    steps:
+      - name: Stage serve repo
+        run: tests/install/macos-desktop-e2e.sh --phase stage
+      - name: Install
+        id: install
+        run: tests/install/macos-desktop-e2e.sh --phase install
+      - name: Update
+        id: update
+        if: steps.install.outputs.bootstrap_skip != 'unavailable'
+        run: tests/install/macos-desktop-e2e.sh --phase update
+"""
+
+
+def test_install_e2e_workflow_collision_takes_the_branded_upstream_leg(tmp_path):
+    """The fork's dead bootstrap_skip guard must not displace upstream's retry.
+
+    The candidate carries upstream's ``tests/install/`` scripts, which never
+    write ``bootstrap_skip``; keeping the fork's hunk would restore a guard on a
+    value nothing produces and drop the leg retry that reruns a flaky pass.
+    """
+    rules = BrandingRules()
+    for text in (_E2E_MACOS_UPSTREAM, _E2E_MACOS_FORK):
+        assert rules.transform_text(text) == text
+
+    rel = ".github/workflows/install-e2e-macos-run.yml"
+    dst, fork, hermes = _merge_tree(
+        tmp_path, _E2E_MACOS_UPSTREAM, _E2E_MACOS_FORK,
+        rel=rel, base_text=_E2E_MACOS_BASE)
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+
+    assert unresolved == []
+    assert (Path(dst) / rel).read_text() == _E2E_MACOS_UPSTREAM
+
+
+# Upstream changed the update step without adopting the leg retry: the fork's
+# guard then collides with a genuinely different region and must fail closed.
+_E2E_MACOS_UPSTREAM_NO_RETRY = _E2E_MACOS_BASE.replace(
+    "run: tests/install/macos-desktop-e2e.sh --phase update",
+    "run: tests/install/macos-desktop-e2e.sh --phase update --retries 2",
+)
+
+# The fork dropped its guard but still edits the colliding region: the anchors
+# no longer describe the old separate-step design, so the resolver refuses.
+_E2E_MACOS_FORK_NO_GUARD = _E2E_MACOS_BASE.replace(
+    "run: tests/install/macos-desktop-e2e.sh --phase update",
+    "run: tests/install/macos-desktop-e2e.sh --phase update --fork",
+)
+
+
+@pytest.mark.parametrize(
+    "upstream_text,fork_text",
+    [
+        (_E2E_MACOS_UPSTREAM_NO_RETRY, _E2E_MACOS_FORK),
+        (_E2E_MACOS_UPSTREAM, _E2E_MACOS_FORK_NO_GUARD),
+    ],
+)
+def test_install_e2e_workflow_collision_stays_fail_closed_on_drift(
+    tmp_path, upstream_text, fork_text
+):
+    """A moved upstream leg or a fork that adopted it must not be taken blindly."""
+    rel = ".github/workflows/install-e2e-macos-run.yml"
+    dst, fork, hermes = _merge_tree(
+        tmp_path, upstream_text, fork_text, rel=rel, base_text=_E2E_MACOS_BASE)
+
+    _fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+
+    assert unresolved == [rel]
+
+
+# Windows writes the leg-retry asset path with backslashes.  The resolver's
+# anchor must not assume the macOS spelling, or a clean Windows collision
+# would fail closed forever.
+_E2E_WINDOWS_BASE = """name: install-e2e windows
+
+on:
+  workflow_dispatch:
+
+jobs:
+  leg:
+    runs-on: windows-latest
+    steps:
+      - name: Update
+        id: update
+        run: tests/install/windows-e2e.ps1 --phase update
+"""
+
+_E2E_WINDOWS_UPSTREAM = """name: install-e2e windows
+
+on:
+  workflow_dispatch:
+
+jobs:
+  leg:
+    runs-on: windows-latest
+    steps:
+      - name: Update
+        id: update
+        run: |
+          python tests\\install\\e2e-assets\\leg_retry.py `
+            --phase stage --phase install --phase update --phase verify-stamp -- `
+            tests/install/windows-e2e.ps1 --phase '{phase}'
+        env:
+          NASTECH_E2E_WORKROOT: ${{ runner.temp }}\\nastech-e2e
+"""
+
+_E2E_WINDOWS_FORK = _E2E_WINDOWS_BASE.replace(
+    "      - name: Update\n",
+    "      - name: Install\n"
+    "        id: install\n"
+    "        run: tests/install/windows-e2e.ps1 --phase install\n"
+    "      - name: Update\n",
+).replace(
+    "      - name: Update\n        id: update\n",
+    "      - name: Update\n        id: update\n"
+    "        if: steps.install.outputs.bootstrap_skip != 'unavailable'\n",
+)
+
+
+def test_install_e2e_windows_collision_takes_the_backslash_leg_retry(tmp_path):
+    """The Windows resolver anchor survives the path separator difference."""
+    rules = BrandingRules()
+    for text in (_E2E_WINDOWS_UPSTREAM, _E2E_WINDOWS_FORK):
+        assert rules.transform_text(text) == text
+    rel = ".github/workflows/install-e2e-windows-run.yml"
+    dst, fork, hermes = _merge_tree(
+        tmp_path, _E2E_WINDOWS_UPSTREAM, _E2E_WINDOWS_FORK,
+        rel=rel, base_text=_E2E_WINDOWS_BASE)
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+
+    assert unresolved == []
+    assert (Path(dst) / rel).read_text() == _E2E_WINDOWS_UPSTREAM
+
+
+def test_pnpm_deps_hash_divergence_is_not_a_merge_collision(tmp_path):
+    """The derived digest is owned by the nix step, not a fail-closed replay.
+
+    Both sides re-derive it independently, so a three-way merge always collides
+    while neither value describes the branded lock.  The replay must leave the
+    candidate's value for ``_reconcile_pnpm_deps_hash`` / the stage-pipeline's
+    nix step to settle, never fail the candidate over it.
+    """
+    rel = "nix/pnpm-deps-hash"
+    upstream = "sha256-1I16efZVEdmBemXezy+0unvA8QHmzt/SYBH1ncos33A=\n"
+    fork = "sha256-HKKXyQ28M4Tdwn+B+il6l4FP4j/VhzG0anhPq9mDffY=\n"
+    dst, fork_root, hermes = _merge_tree(
+        tmp_path, upstream, fork, rel=rel,
+        base_text="sha256-Y3jmi5nLLgGOGqcm9rgvyGbmcFJQk1Ro3+IsymICoiQ=\n")
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork_root, upstream_src=hermes)
+
+    assert unresolved == []
+    assert fixed == []
+    assert (Path(dst) / rel).read_text() == upstream
+
+
+# A pnpm lock the fork and upstream both rewrote: upstream bumps Playwright,
+# the fork keeps its older snapshot and adds its own direct UI dependency plus
+# the glob/minimatch security pins.  The candidate's package.json files are
+# upstream-derived, so the branded side of each collision is the only one that
+# satisfies a frozen install; the fork's pins live outside the hunks.
+_LOCK_FILLER = "".join(
+    f"  filler-{index}:\n    resolution: {{integrity: sha512-fill{index}}}\n\n"
+    for index in range(12)
+)
+_LOCK_BASE = """lockfileVersion: '9.0'
+
+overrides:
+  lodash: 4.17.21
+
+importers:
+  apps/desktop:
+    dependencies:
+      '@playwright/test':
+        specifier: 1.64.0
+        version: 1.64.0
+      '@nastech/shared':
+        specifier: workspace:*
+        version: link:../shared
+
+packages:
+
+  '@playwright/test@1.64.0':
+    resolution: {integrity: sha512-old}
+
+""" + _LOCK_FILLER + "  zzz-tail:\n    resolution: {integrity: sha512-tail}\n\n"
+
+_LOCK_UPSTREAM = _LOCK_BASE.replace("1.64.0", "1.65.0")
+
+_LOCK_FORK = _LOCK_BASE.replace(
+    "  lodash: 4.17.21",
+    "  glob@>=9: 14.0.3\n  minimatch@>=7: 11.0.4\n  lodash: 4.17.21",
+).replace(
+    "      '@playwright/test':",
+    "      '@nastech-research/ui':\n"
+    "        specifier: 0.19.1\n"
+    "        version: 0.19.1\n"
+    "      '@playwright/test':",
+).replace(
+    "  zzz-tail:",
+    "  glob@14.0.3:\n"
+    "    resolution: {integrity: sha512-glob}\n\n"
+    "  minimatch@11.0.4:\n"
+    "    resolution: {integrity: sha512-minimatch}\n\n"
+    "  zzz-tail:",
+)
+
+
+def _lock_merge_tree(tmp_path, upstream_text=_LOCK_UPSTREAM,
+                     fork_text=_LOCK_FORK, playwright="1.65.0"):
+    dst, fork, hermes = _merge_tree(
+        tmp_path, upstream_text, fork_text,
+        rel="pnpm-lock.yaml", base_text=_LOCK_BASE)
+    for rel, group, deps in (
+        ("apps/desktop/package.json", "dependencies",
+         {"@playwright/test": playwright, "@nastech/shared": "workspace:*"}),
+        ("tests-js/package.json", "devDependencies",
+         {"@playwright/test": playwright}),
+    ):
+        path = Path(dst) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({group: deps}))
+    return dst, fork, hermes
+
+
+def test_pnpm_lock_collision_follows_the_candidate_manifests(tmp_path):
+    """The fork's stale dependency region must not override upstream's bump."""
+    rules = BrandingRules()
+    for text in (_LOCK_BASE, _LOCK_UPSTREAM, _LOCK_FORK):
+        assert rules.transform_text(text) == text
+
+    dst, fork, hermes = _lock_merge_tree(tmp_path)
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+
+    assert unresolved == []
+    assert fixed == ["pnpm-lock.yaml"]
+    text = (Path(dst) / "pnpm-lock.yaml").read_text()
+    # upstream's newer dependency and every fork security pin survive
+    assert "'@playwright/test':\n        specifier: 1.65.0" in text
+    assert "'@playwright/test@1.65.0':" in text
+    assert "1.64.0" not in text
+    assert "glob@>=9: 14.0.3" in text
+    assert "minimatch@>=7: 11.0.4" in text
+    assert "glob@14.0.3:" in text
+    assert "minimatch@11.0.4:" in text
+    assert "      '@nastech/shared':" in text
+    assert "<<<<<<<" not in text
+
+
+# Force a hunk collision the way the real fork did: both sides edited the
+# Playwright specifier line.  The non-conflicting regions (pins, other deps)
+# still union in.
+_LOCK_FORK_CONFLICT = _LOCK_FORK.replace(
+    "        specifier: 1.64.0", "        specifier: 1.64.1")
+
+
+def test_pnpm_lock_conflict_takes_the_candidate_manifests_side(tmp_path):
+    """When both sides really collide, the branded newer version wins."""
+    dst, fork, hermes = _lock_merge_tree(tmp_path, fork_text=_LOCK_FORK_CONFLICT)
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+
+    assert unresolved == []
+    assert fixed == ["pnpm-lock.yaml"]
+    text = (Path(dst) / "pnpm-lock.yaml").read_text()
+    assert "specifier: 1.65.0" in text
+    assert "1.64.1" not in text
+    assert "glob@>=9: 14.0.3" in text
+    assert "minimatch@>=7: 11.0.4" in text
+    assert "      '@nastech/shared':" in text
+    assert "<<<<<<<" not in text
+
+
+# Built programmatically so a literal conflict marker never appears in this
+# source file (git diff --check rejects those, even in test fixtures).
+_CONFLICT_MARKERS = (
+    "<" * 7 + " branded upstream tip\n",
+    "=" * 7 + "\n",
+    ">" * 7 + " the fork\n",
+)
+
+
+def test_pnpm_importer_hunk_keeps_only_manifest_declared_deps(tmp_path):
+    """A mixed hunk: drop upstream's deleted UI, keep the workspace dep."""
+    app = tmp_path / "apps" / "desktop"
+    app.mkdir(parents=True)
+    (app / "package.json").write_text(json.dumps({
+        "dependencies": {"@nastech/shared": "workspace:*"},
+    }))
+    start, sep, end = _CONFLICT_MARKERS
+    text = (
+        "importers:\n  apps/desktop:\n    dependencies:\n"
+        + start + sep
+        + "      '@nastech-research/ui':\n"
+        "        specifier: 0.19.1\n"
+        "        version: 0.19.1\n"
+        "      '@nastech/shared':\n"
+        "        specifier: workspace:*\n"
+        "        version: link:../shared\n"
+        + end
+    )
+
+    resolved, unresolved = _resolve_hunks_taking_ours_keep_manifest_deps(
+        text, str(tmp_path))
+
+    assert unresolved is False
+    assert "'@nastech-research/ui':" not in resolved
+    assert "'@nastech/shared':" in resolved
+    assert start.strip() not in resolved
+
+
+def test_pnpm_importer_hunk_without_manifest_fails_closed(tmp_path):
+    """No manifest means no honest answer about the importer's dependencies."""
+    start, sep, end = _CONFLICT_MARKERS
+    text = (
+        "importers:\n  apps/desktop:\n    dependencies:\n"
+        + start + sep
+        + "      '@nastech/shared':\n"
+        "        specifier: workspace:*\n"
+        "        version: link:../shared\n"
+        + end
+    )
+    resolved, unresolved = _resolve_hunks_taking_ours_keep_manifest_deps(
+        text, str(tmp_path))
+    assert unresolved is True
+    assert start.strip() in resolved
+
+
+@pytest.mark.parametrize(
+    "upstream_text,fork_text,playwright",
+    [
+        # upstream dropped Playwright: the manifest's version is nowhere in
+        # the branded side, so there is no honest resolution
+        (_LOCK_UPSTREAM.replace(
+            "\n  '@playwright/test@1.65.0':\n"
+            "    resolution: {integrity: sha512-old}\n", "\n"),
+         _LOCK_FORK_CONFLICT, "1.65.0"),
+        # the fork dropped its own pins: nothing proves the result safe
+        (_LOCK_UPSTREAM,
+         _LOCK_FORK_CONFLICT.replace("  glob@>=9: 14.0.3\n", ""), "1.65.0"),
+        # the candidate manifest asks for the fork's version: the branded side
+        # is no longer the authority
+        (_LOCK_UPSTREAM, _LOCK_FORK_CONFLICT, "1.64.0"),
+    ],
+)
+def test_pnpm_lock_collision_stays_fail_closed_on_drift(
+    tmp_path, upstream_text, fork_text, playwright
+):
+    """A moved version or a missing pin must not be resolved blindly."""
+    dst, fork, hermes = _lock_merge_tree(
+        tmp_path, upstream_text, fork_text, playwright)
+
+    _fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+
+    assert unresolved == ["pnpm-lock.yaml"]
 
 
 _MERGE_QUOTE_BASE = """FEED = "https://cdn.example.test/feed"
@@ -10155,6 +10868,41 @@ def test_a_policy_table_file_resolves_its_collision_fork_side(tmp_path):
     assert "AUDIT_DAYS = 30" in text
     # The fork's non-collided fix rode the union too.
     assert "releases/download" in text
+
+
+def test_the_os_lane_runner_budget_resolves_fork_side(tmp_path):
+    """The fork's 4-core timeout budget survives upstream's env-block edit."""
+    rel = ".github/workflows/tests-os.yml"
+    base = (
+        "jobs:\n"
+        "  os-tests:\n"
+        "    steps:\n"
+        "      - name: Run\n"
+        "        env:\n"
+        "          NASTECH_TEST_SLICE: ${{ matrix.slice || '' }}\n"
+        "          NASTECH_TEST_FILE_TIMEOUT: '900'\n"
+    )
+    upstream = base.replace(
+        "          NASTECH_TEST_SLICE: ${{ matrix.slice || '' }}\n", ""
+    ).replace(
+        "          NASTECH_TEST_FILE_TIMEOUT: '900'\n", ""
+    )
+    fork = base.replace(
+        "          NASTECH_TEST_FILE_TIMEOUT: '900'\n",
+        "          NASTECH_TEST_FILE_TIMEOUT: '1200'\n",
+    )
+    dst, fork_root, hermes = _merge_tree(
+        tmp_path, upstream, fork, rel=rel, base_text=base)
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork_root, upstream_src=hermes)
+
+    assert unresolved == []
+    assert fixed == [rel]
+    text = (Path(dst) / rel).read_text()
+    assert "NASTECH_TEST_FILE_TIMEOUT: '1200'" in text
+    assert "NASTECH_TEST_FILE_TIMEOUT: '900'" not in text
+    assert "<<<<<<<" not in text
 
 
 def test_the_darwin_handoff_seam_resolves_its_collision_fork_side(tmp_path):
