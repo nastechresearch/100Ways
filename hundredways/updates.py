@@ -1111,6 +1111,39 @@ def _reconcile_catalog_redirect_host_test(dst: str) -> int:
     return 1
 
 
+def _reconcile_catalog_ensure_sorted_installed(dst: str) -> int:
+    """Re-sort the offline-ensure installed assertion after the rename.
+
+    The ensure test asserts ``sorted(...) == [...]`` over the two default
+    plugins.  Upstream's list ``["hermes-security", "langfuse"]`` is sorted
+    (``h`` < ``l``); the rename rewrites the first entry to
+    ``nastech-security`` without re-sorting, and ``l`` < ``n`` makes the
+    branded literal permanently unequal to the sorted call sequence.  The
+    production install order is entry order and is untouched; only the
+    expected literal is re-sorted.  No-op once corrected.  Returns 1 when
+    the file changed.
+    """
+    path = os.path.join(dst, "tests", "nastech_cli", "test_default_plugins_ensure.py")
+    if not os.path.isfile(path):
+        return 0
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return 0
+    needle = 'assert sorted(name for _, name in calls) == ["nastech-security", "langfuse"]'
+    if needle not in text:
+        return 0
+    updated = text.replace(
+        needle,
+        'assert sorted(name for _, name in calls) == ["langfuse", "nastech-security"]',
+        1,
+    )
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(updated)
+    return 1
+
+
 def _reconcile_serve_handler_ledger(dst: str) -> int:
     """Re-sort the serve-handler ledger after the rename moves its rows.
 
@@ -1285,6 +1318,43 @@ def _reconcile_hermez_obfuscation(dst: str) -> int:
                 fh.write(new_text)
             return 1
     return 0
+
+
+def _reconcile_browser_log_redaction_keys(dst: str) -> int:
+    """Rebrand the canonical session-key names in the browser log redactor.
+
+    ``SENSITIVE_OBJECT_KEY_NAMES`` and ``SENSITIVE_URL_PARAM_NAMES`` hold
+    canonicalized (lowercase, concatenated) key names.  The anchored token
+    pass rebrands the hyphenated header pattern but cannot reach the
+    concatenated lowercase compounds, so ``xhermessessiontoken`` and
+    friends survive branding while the header itself becomes
+    ``X-Nastech-Session-Token``.  The object formatter then fails to
+    recognize the branded key, the whole-value mask never fires, and the
+    regex fallback stops at the first comma of a multi-word secret --
+    leaking the tail into the stored browser log.  Rebrand the three
+    stale compounds in that one file.  Returns 1 when the file changed.
+    """
+    rel = "apps/desktop/src/lib/browser-client-log-redaction.ts"
+    path = os.path.join(dst, *rel.split("/"))
+    if not os.path.isfile(path):
+        return 0
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return 0
+    updated = text
+    for stale, branded in (
+        ("'hermesdashboardsessiontoken'", "'nastechdashboardsessiontoken'"),
+        ("'xhermessessiontoken'", "'xnastechsessiontoken'"),
+        ("'hermessession'", "'nastechsession'"),
+    ):
+        updated = updated.replace(stale, branded)
+    if updated == text:
+        return 0
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(updated)
+    return 1
 
 
 def _move_export_block(text: str, export_line: str, anchor_line: str) -> str:
@@ -1472,6 +1542,378 @@ def _reconcile_desktop_export_order(dst: str) -> list[str]:
                 fh.write(updated)
             repaired.append("apps/desktop/src/sdk/index.ts")
     return repaired
+
+
+def _brand_natural_key(value: str) -> tuple:
+    """Case-folded natural-order key, matching the linter's collator order."""
+    parts = re.split(r"(\d+)", value.casefold())
+    key = tuple((1, int(p)) if p.isdigit() else (0, p) for p in parts if p != "")
+    return key + ((2, value),)
+
+
+_BRAND_NAMED_EXPORT_RE = re.compile(
+    r"export(?:\s+type)?\s*\{(?P<names>[^}]*)\}\s*from\s*(?:'[^']*'|\"[^\"]*\")"
+)
+
+
+def _brand_exported_name(entry: str) -> str:
+    base = re.sub(r"^type\s+", "", entry.strip())
+    return base.split(" as ")[-1].strip()
+
+
+def _sort_brand_named_export_blocks(text: str) -> str:
+    """Sort names inside branded ``export { ... } from '...'`` blocks.
+
+    ``perfectionist/sort-named-exports`` (natural, ascending) is an error in
+    the shared lint config.  Renaming moves names across the collator order:
+    ``isHermesCloudUrl`` sorts after ``HERMES_CLOUD_MANAGED`` upstream, but
+    ``isNastechCloudUrl`` sorts before ``NASTECH_CLOUD_MANAGED`` once branded
+    (and likewise ``isGatewayReauthRequired`` vs ``NastechWebSocketUrlOptions``).
+    Only blocks containing a branded name are re-sorted, entries keep their
+    ``type`` prefixes, and blocks carrying comments are left alone.
+    """
+
+    def repl(match: re.Match) -> str:
+        names_text = match.group("names")
+        if "/" in names_text or "*" in names_text:
+            return match.group(0)
+        entries = [entry.strip() for entry in names_text.split(",") if entry.strip()]
+        if len(entries) < 2 or not any("nastech" in e.casefold() for e in entries):
+            return match.group(0)
+        ordered = sorted(
+            entries, key=lambda e: (_brand_natural_key(_brand_exported_name(e)), e)
+        )
+        if ordered == entries:
+            return match.group(0)
+        whole = match.group(0)
+        if "\n" not in names_text:
+            rebuilt = " " + ", ".join(ordered) + " "
+        else:
+            indent_match = re.search(r"\n([ \t]*)\S", names_text)
+            indent = indent_match.group(1) if indent_match else "  "
+            rebuilt = "\n" + ",\n".join(f"{indent}{entry}" for entry in ordered) + "\n"
+        start = whole.index("{") + 1
+        end = whole.index("}")
+        return whole[:start] + rebuilt + whole[end:]
+
+    return _BRAND_NAMED_EXPORT_RE.sub(repl, text)
+
+
+def _reconcile_shared_named_export_order(dst: str) -> list[str]:
+    """Re-sort the shared package's named-export blocks after the rename."""
+    rel = "apps/shared/src/index.ts"
+    path = os.path.join(dst, *rel.split("/"))
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    updated = _sort_brand_named_export_blocks(text)
+    if updated == text:
+        return []
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(updated)
+    return [rel]
+
+
+_BRAND_BUILTIN_MODULES = frozenset({
+    "assert", "buffer", "child_process", "cluster", "console", "crypto", "dns",
+    "events", "fs", "http", "http2", "https", "inspector", "module", "net", "os",
+    "path", "perf_hooks", "process", "querystring", "readline", "repl", "stream",
+    "string_decoder", "test", "timers", "tls", "trace_events", "tty", "url", "util",
+    "v8", "vm", "worker_threads", "zlib",
+})
+_BRAND_IMPORT_FROM_RE = re.compile(r"""\bfrom\s*['"]([^'"]+)['"]""")
+_BRAND_IMPORT_SIDE_EFFECT_RE = re.compile(r"""^import\s*['"]([^'"]+)['"]\s*;?\s*$""")
+
+
+def _brand_import_group(spec: str, side_effect: bool) -> int:
+    """The shared config's sort-imports group rank for one module specifier."""
+    if side_effect:
+        return 0
+    if spec.startswith("node:") or spec.split("/")[0] in _BRAND_BUILTIN_MODULES:
+        return 1
+    if spec == ".." or spec.startswith("../"):
+        return 4
+    if spec.startswith("./"):
+        return 6 if re.fullmatch(r"\./index(\.[^/]*)?", spec) or spec == "./" else 5
+    if spec.startswith(("@/", "~/", "/")):
+        return 3
+    return 2
+
+
+def _sort_brand_import_statements(text: str) -> str:
+    """Sort contiguous top-level import statements by group then specifier.
+
+    ``perfectionist/sort-imports`` is an error in the shared lint config.
+    Upstream's ``@hermes/...`` specifiers sort before ``@nanostores/react``;
+    renamed to ``@nastech/...`` they sort after it, so every upstream-ordered
+    block that mixes the two groups is de-ordered by the rename alone.  Only
+    adjacent (blank-line-free) statement runs are sorted, statements travel
+    whole (multi-line imports included), and any run the parser cannot read
+    cleanly is left exactly as written.
+    """
+    lines = text.split("\n")
+    out: list[str] = []
+    index = 0
+    total = len(lines)
+    while index < total:
+        if not lines[index].startswith("import ") and not lines[index].startswith("import\t"):
+            out.append(lines[index])
+            index += 1
+            continue
+        statements: list[tuple[int, int, str, bool]] = []
+        end = index
+        clean = True
+        while end < total and (lines[end].startswith("import ") or lines[end].startswith("import\t")):
+            side = _BRAND_IMPORT_SIDE_EFFECT_RE.match(lines[end])
+            if side:
+                statements.append((end, end + 1, side.group(1), True))
+                end += 1
+                continue
+            scan = end
+            spec = None
+            while scan < total:
+                found = _BRAND_IMPORT_FROM_RE.search(lines[scan])
+                if found:
+                    spec = found.group(1)
+                    break
+                if scan > end and (
+                    not lines[scan].strip()
+                    or lines[scan].startswith("import ")
+                    or lines[scan].startswith("export ")
+                ):
+                    break
+                scan += 1
+            if spec is None:
+                clean = False
+                break
+            statements.append((end, scan + 1, spec, False))
+            end = scan + 1
+        if not clean or len(statements) < 2:
+            out.extend(lines[index:end])
+            index = end
+            continue
+        ordered = sorted(
+            statements,
+            key=lambda s: (_brand_import_group(s[2], s[3]), _brand_natural_key(s[2]), s[2]),
+        )
+        for start, stop, _spec, _side in ordered:
+            out.extend(lines[start:stop])
+        index = end
+    return "\n".join(out)
+
+
+def _reconcile_ui_tui_import_order(dst: str) -> list[str]:
+    """Re-sort the TUI workspace's import blocks after the rename."""
+    repaired: list[str] = []
+    for rel in _walk_files(dst):
+        if not rel.startswith("ui-tui/") or not rel.endswith((".ts", ".tsx", ".mts", ".cts")):
+            continue
+        if is_locked_path(rel) or is_immutable_path(rel):
+            continue
+        path = os.path.join(dst, *rel.split("/"))
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        updated = _sort_brand_import_statements(text)
+        if updated != text:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            repaired.append(rel)
+    return repaired
+
+
+_FLOATING_PROMISE_SITES = (
+    ("web/src/lib/use-learn-handoff.ts",
+     "    getController().enqueue(seed);",
+     "    void getController().enqueue(seed);"),
+    ("web/src/pages/McpPage.tsx",
+     "    loadServers().finally(() => setLoading(false));",
+     "    void loadServers().finally(() => setLoading(false));"),
+    ("web/src/pages/SkillsPage.tsx",
+     "    navigate(target, { state: learnState });",
+     "    void navigate(target, { state: learnState });"),
+    ("ui-tui/src/__tests__/inkPluginCardReconnect.test.tsx",
+     "    lifecycle.resumeById('s')",
+     "    void lifecycle.resumeById('s')"),
+    ("ui-tui/src/__tests__/submitExactRegistryName.test.tsx",
+     "      submission.submit(text)",
+     "      void submission.submit(text)"),
+    ("ui-tui/src/app/slash/commands/display.ts",
+     "      ctx.gateway.rpc<ConfigSetResponse>('config.set', { key: 'indicator', value }).then(",
+     "      void ctx.gateway.rpc<ConfigSetResponse>('config.set', { key: 'indicator', value }).then("),
+)
+
+_CHATPAGE_DEPS_ANCHOR = "  }, [\n    hasActivated, channel, clearReconnectTimer, learnHandoff,"
+_CHATPAGE_DEPS_DISABLE = (
+    "    // terminalTheme is intentionally excluded: the live term is created once\n"
+    "    // here and its theme is kept in sync by the dedicated effect below.\n"
+    "    // eslint-disable-next-line react-hooks/exhaustive-deps\n"
+    + _CHATPAGE_DEPS_ANCHOR
+)
+
+
+def _reconcile_floating_promise_sites(dst: str) -> list[str]:
+    """Explicitly void the floating calls the diff-scoped lint ratchet flags.
+
+    The workspace lint runner fails on warnings that appear in the current
+    diff.  In a sync candidate every carried line is in the diff, so the
+    handful of fire-and-forget calls upstream already ships -- plus one
+    effect whose theme dependency is deliberately excluded because a
+    dedicated effect syncs the live terminal's theme -- fail the lane even
+    though upstream's own small diffs never surface them.  Each site is
+    rewritten in place; nothing is awaited, sequenced, or suppressed beyond
+    the one justified deps exclusion.
+    """
+    fixed: list[str] = []
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for rel, needle, replacement in _FLOATING_PROMISE_SITES:
+        grouped.setdefault(rel, []).append((needle, replacement))
+    grouped.setdefault("web/src/pages/ChatPage.tsx", []).append(
+        (_CHATPAGE_DEPS_ANCHOR, _CHATPAGE_DEPS_DISABLE)
+    )
+    for rel, pairs in grouped.items():
+        path = os.path.join(dst, *rel.split("/"))
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        updated = text
+        for needle, replacement in pairs:
+            if replacement in updated:
+                continue  # already applied (the ChatPage anchor survives its rewrite)
+            if needle in updated:
+                updated = updated.replace(needle, replacement, 1)
+        if updated != text:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            fixed.append(rel)
+    return fixed
+
+
+def _pm_wire_write_helper(component: str) -> str:
+    """The fork's resilient JSON-line writer, chunked with pipe retries."""
+    return (
+        "def _write_json_line(fd: int, message: dict) -> None:\n"
+        "    import errno as _errno\n"
+        "    import time\n"
+        "\n"
+        '    if sys.platform == "win32":\n'
+        "        try:\n"
+        "            import msvcrt\n"
+        "\n"
+        "            msvcrt.setmode(fd, os.O_BINARY)\n"
+        "        except OSError:  # health: allow S110 -- best-effort binary fd mode; write path reports real errors\n"
+        "            pass\n"
+        '    payload = (json.dumps(message) + "\\n").encode("utf-8")\n'
+        "    view = memoryview(payload)\n"
+        "    retries = 0\n"
+        "    while view:\n"
+        "        try:\n"
+        "            written = os.write(fd, view[:4096])\n"
+        "        except BlockingIOError:\n"
+        "            import select\n"
+        "\n"
+        "            try:\n"
+        "                select.select([], [fd], [], 0.05)\n"
+        "            except (OSError, ValueError):\n"
+        "                time.sleep(0.05)\n"
+        "            continue\n"
+        "        except OSError as exc:\n"
+        "            if exc.errno in {_errno.EINVAL, getattr(_errno, \"EWOULDBLOCK\", None), getattr(_errno, \"EAGAIN\", None)} and retries < 20:\n"
+        "                retries += 1\n"
+        "                time.sleep(0.05)\n"
+        "                continue\n"
+        f'            raise RuntimeError(f"PM {component} wire write failed: {{exc}}") from exc\n'
+        "        if not written:\n"
+        "            if retries < 20:\n"
+        "                retries += 1\n"
+        "                time.sleep(0.05)\n"
+        "                continue\n"
+        f'            raise RuntimeError("PM {component} wire write returned 0 bytes")\n'
+        "        retries = 0\n"
+        "        view = view[written:]\n"
+    )
+
+
+def _reconcile_pm_wire_write_resilience(dst: str) -> list[str]:
+    """Restore the resilient wire writer on the PM worker and client.
+
+    A broken Windows pipe must surface as one clean PM error, not a raw
+    traceback from a buffered text write.  The fork carries
+    ``_write_json_line`` for exactly that; the synced worker/client shapes
+    write through buffered text streams instead, and their own resilience
+    test imports the helper by name.  Reinsert the helper and route each
+    send through it when the stream exposes a real file descriptor,
+    keeping the buffered write for descriptor-less test doubles.
+    """
+    fixed: list[str] = []
+    worker_rel = "pm/worker.py"
+    worker_path = os.path.join(dst, *worker_rel.split("/"))
+    if os.path.isfile(worker_path):
+        try:
+            with open(worker_path, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            text = ""
+        if "def _write_json_line" not in text and "\ndef _serve(" in text:
+            updated = text.replace(
+                "\ndef _serve(",
+                "\n\n" + _pm_wire_write_helper("worker") + "\ndef _serve(",
+                1,
+            )
+            updated = updated.replace(
+                '    def send(data):\n        wire.write(json.dumps({"id": request["id"], **data}) + "\\n")',
+                '    def send(data):\n'
+                '        message = {"id": request["id"], **data}\n'
+                "        try:\n"
+                "            _write_json_line(wire.fileno(), message)\n"
+                "        except (AttributeError, OSError, ValueError):\n"
+                '            wire.write(json.dumps(message) + "\\n")',
+                1,
+            )
+            if updated != text:
+                with open(worker_path, "w", encoding="utf-8") as fh:
+                    fh.write(updated)
+                fixed.append(worker_rel)
+    client_rel = "pm/client.py"
+    client_path = os.path.join(dst, *client_rel.split("/"))
+    if os.path.isfile(client_path):
+        try:
+            with open(client_path, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            text = ""
+        if "def _write_json_line" not in text and "\ndef _exchange(" in text:
+            updated = text.replace(
+                "\ndef _exchange(",
+                "\n\n" + _pm_wire_write_helper("client") + "\ndef _exchange(",
+                1,
+            )
+            updated = updated.replace(
+                '            writer.write(json.dumps({"id": request_id, "cancel": cancelled, **data}) + "\\n")\n'
+                "            writer.flush()",
+                '            message = {"id": request_id, "cancel": cancelled, **data}\n'
+                "            try:\n"
+                "                _write_json_line(writer.fileno(), message)\n"
+                "            except (AttributeError, OSError, ValueError):\n"
+                '                writer.write(json.dumps(message) + "\\n")\n'
+                "                writer.flush()",
+                1,
+            )
+            if updated != text:
+                with open(client_path, "w", encoding="utf-8") as fh:
+                    fh.write(updated)
+                fixed.append(client_rel)
+    return fixed
 
 
 def _reconcile_credential_display_test(dst: str) -> int:
@@ -4270,6 +4712,35 @@ def _reconcile_budget_write(dst: str, rel: str, text: str) -> None:
         fh.write(text)
 
 
+def _reconcile_ci_budgets_js_legs(dst: str) -> list[str]:
+    """Budget the fork's JS leg names in ``ci_budgets.json``.
+
+    The synced budget table keys the JS lane as ``JS & TS checks (*/*)``
+    (the upstream ``(1/2)`` shard names).  This fork's lane runs a
+    ``workspace`` leg plus ``ui-1``..``ui-4`` legs, so every one of those
+    jobs reads as unbudgeted.  Add the fork leg patterns next to the
+    upstream one, sized from the same calibration basis the table declares
+    (observed leg wall clocks with headroom: ui legs ~3.5 min, workspace
+    leg ~6 min).  No-op once present.
+    """
+    rel = "scripts/ci/ci_budgets.json"
+    text = _reconcile_budget_read(dst, rel)
+    if text is None or '"JS & TS checks (workspace)"' in text:
+        return []
+    anchor = '    { "pattern": "JS & TS checks (*/*)", "max_s": 270 },\n'
+    if anchor not in text:
+        return []
+    updated = text.replace(
+        anchor,
+        anchor
+        + '    { "pattern": "JS & TS checks (workspace)", "max_s": 450 },\n'
+        + '    { "pattern": "JS & TS checks (ui-*)", "max_s": 270 },\n',
+        1,
+    )
+    _reconcile_budget_write(dst, rel, updated)
+    return [rel]
+
+
 def _reconcile_ci_runner_budgets(dst: str) -> list[str]:
     """Give the branded Windows/Python lanes a free-runner wall-clock budget.
 
@@ -5774,6 +6245,135 @@ _BUNDLED_LEG_MARKERS = (
 
 class DesktopReleaseLegAnchorError(ValueError):
     """The desktop release workflow moved, so the fork's leg guards could not be re-applied."""
+
+
+_DESKTOP_CANARY_TAG_REPLACEMENTS = (
+    ("'Release tag to bundle (vX.Y.Z or vX.Y.Z+canary.YYYYMMDDTHHMMSSZ). Must exist on the repo.'",
+     "'Release tag to bundle (vX.Y.Z or canary.YYYYMMDDTHHMMSSZ-vX.Y.Z). Must exist on the repo.'"),
+    ('[[ "$TAG" == *+canary.* ]]', '[[ "$TAG" == canary.* ]]'),
+    ("v[0-9]*.[0-9]*.[0-9]*+canary.20[0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z)",
+     "canary.20[0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-v[0-9]*.[0-9]*.[0-9]*)"),
+    ("'$TAG' is not a release tag (vX.Y.Z or vX.Y.Z+canary.YYYYMMDDTHHMMSSZ)",
+     "'$TAG' is not a release tag (vX.Y.Z or canary.YYYYMMDDTHHMMSSZ-vX.Y.Z)"),
+    ("            *+canary.*)\n", "            canary.*)\n"),
+    ('sys.argv[1].split("+canary.", 1)[1]', 'sys.argv[1].split(".", 1)[1].split("-", 1)[0]'),
+    ('-notlike "*+canary.*"', '-notlike "canary.*"'),
+    ('[[ "$NASTECH_PAYLOAD_TAG" == *+canary.* ]]', '[[ "$NASTECH_PAYLOAD_TAG" == canary.* ]]'),
+    ("contains(inputs.tag, '+canary.')", "startsWith(inputs.tag, 'canary.')"),
+)
+
+
+def _reconcile_desktop_workflow_canary_tags(dst: str) -> list[str]:
+    """Point the bundled-release workflow at the canonical canary tag shape.
+
+    The workflow is fork-preferred in the divergence replay, so its tag
+    patterns keep the retired ``vX.Y.Z+canary.<stamp>`` spelling while the
+    synced tree -- the channel authority, the release-role helpers and the
+    tests that execute these very scripts -- speaks
+    ``canary.<stamp>-vX.Y.Z``.  The Windows packaging script then builds the
+    Store variant for canary candidates it should never build, and the
+    validate job rejects every real canary tag.  Rewrite each retired
+    pattern to the canonical shape; the retired spelling stays readable by
+    the channel authority's legacy matcher, it just stops being produced
+    or gated on here.
+    """
+    rel = ".github/workflows/desktop-bundled-release.yml"
+    text = _reconcile_budget_read(dst, rel)
+    if text is None:
+        return []
+    updated = text
+    for stale, branded in _DESKTOP_CANARY_TAG_REPLACEMENTS:
+        updated = updated.replace(stale, branded)
+    if updated == text:
+        return []
+    _reconcile_budget_write(dst, rel, updated)
+    return [rel]
+
+
+def _reconcile_desktop_smoke_controller_ref(dst: str) -> list[str]:
+    """Guard the smoke checkout's controller ref to channel and commit claims.
+
+    The smoke lane checks out the trusted controller's scripts, selected by
+    ``inputs.controller-sha``.  The fork expression trusts that ref for any
+    non-empty channel build value reaching it; the synced threading test
+    pins the narrower authority -- a channel build, or a ``commit.`` claim
+    tag -- after which the dispatched ref (or the explicit sha input) is
+    the only other source.  Rewrite the one ``ref:`` line to the guarded
+    form.
+    """
+    rel = ".github/workflows/desktop-bundle-smoke.yml"
+    text = _reconcile_budget_read(dst, rel)
+    if text is None:
+        return []
+    stale = (
+        "ref: ${{ github.event_name == 'workflow_dispatch' && github.sha "
+        "|| inputs.channel-build != '' && inputs.controller-sha || inputs.sha }}"
+    )
+    if stale not in text:
+        return []
+    updated = text.replace(
+        stale,
+        "ref: ${{ github.event_name == 'workflow_dispatch' && github.sha "
+        "|| (inputs.channel-build != '' || startsWith(inputs.tag, 'commit.')) && inputs.controller-sha || inputs.sha }}",
+        1,
+    )
+    _reconcile_budget_write(dst, rel, updated)
+    return [rel]
+
+
+_NOTARY_PREFLIGHT_STEP = (
+    "\n"
+    "      - name: Verify App Store Connect credentials for notarytool\n"
+    "        # Fail in seconds instead of after building and signing (~10 min) when\n"
+    "        # the App Store Connect API key in release-signing is revoked,\n"
+    "        # malformed, or missing a legal agreement (HTTP 401/403). Transient\n"
+    "        # Apple 5xx / network blips warn and continue so Build and package\n"
+    "        # keeps its retry path. Must NOT re-declare APPLE_API_KEY in step env.\n"
+    "        if: inputs.skip-signed != true && (inputs.upload_release == true || inputs.release-phase == 'candidate' || inputs.build_commit != '' || inputs.channel != '')\n"
+    "        shell: bash\n"
+    "        env:\n"
+    "          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}\n"
+    "          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}\n"
+    "        run: |\n"
+    "          if [ -f .build/channel-controller/scripts/ci/check_macos_notary_auth.py ]; then\n"
+    "            python .build/channel-controller/scripts/ci/check_macos_notary_auth.py\n"
+    "          elif [ -f scripts/ci/check_macos_notary_auth.py ]; then\n"
+    "            python -m scripts.ci.check_macos_notary_auth\n"
+    '          elif [ -n "$NASTECH_BUILD_COMMIT" ]; then\n'
+    '            echo "::warning::scripts/ci/check_macos_notary_auth.py not present in commit $NASTECH_BUILD_COMMIT; skipping notarization credential preflight"\n'
+    "          else\n"
+    '            echo "::error::scripts/ci/check_macos_notary_auth.py is missing from the release checkout"\n'
+    "            exit 1\n"
+    "          fi\n"
+)
+
+
+def _reconcile_desktop_workflow_notary_preflight(dst: str) -> list[str]:
+    """Verify notarization credentials before the darwin build, not after it.
+
+    The darwin legs write the App Store Connect key and then build and sign
+    for minutes before notarytool ever sees the credentials; a revoked or
+    malformed key is discovered only at the end.  The synced preflight runs
+    the checkout's credential check immediately after the key write (with
+    the trusted-controller copy preferred when the leg staged one) and
+    fails in seconds, while transient Apple errors warn and keep the build
+    step's retry path.  Insert the step right after the key-write step --
+    the legs share that step list, so one insertion covers both -- gated
+    exactly like the write itself and never re-declaring ``APPLE_API_KEY``
+    in step env, which would shadow the file path the write step exports.
+    """
+    rel = ".github/workflows/desktop-bundled-release.yml"
+    text = _reconcile_budget_read(dst, rel)
+    if text is None or "check_macos_notary_auth" in text:
+        return []
+    anchor = (
+        "          printf '%s\\n' \"$APPLE_API_KEY_P8\" > \"$RUNNER_TEMP/apple-api-key.p8\"\n"
+        '          echo "APPLE_API_KEY=$RUNNER_TEMP/apple-api-key.p8" >> "$GITHUB_ENV"\n'
+    )
+    if anchor not in text:
+        return []
+    _reconcile_budget_write(dst, rel, text.replace(anchor, anchor + _NOTARY_PREFLIGHT_STEP, 1))
+    return [rel]
 
 
 def _reconcile_desktop_release_leg_guards(dst: str) -> list[str]:
@@ -13242,6 +13842,9 @@ def reconcile_tree(
     if _reconcile_hermez_obfuscation(dst):
         result.total += 1
         result.fixed.append("tests/nastech_cli/test_gateway_restart_loop.py")
+    if _reconcile_browser_log_redaction_keys(dst):
+        result.total += 1
+        result.fixed.append("apps/desktop/src/lib/browser-client-log-redaction.ts")
     if _reconcile_credential_display_test(dst):
         result.total += 1
         result.fixed.append("tests/nastech_cli/test_show_config_credential.py")
@@ -13249,6 +13852,18 @@ def reconcile_tree(
         result.total += 1
         result.fixed.append("nastech_cli/plugins_cmd.py")
     for rel in _reconcile_desktop_export_order(dst):
+        result.total += 1
+        result.fixed.append(rel)
+    for rel in _reconcile_shared_named_export_order(dst):
+        result.total += 1
+        result.fixed.append(rel)
+    for rel in _reconcile_ui_tui_import_order(dst):
+        result.total += 1
+        result.fixed.append(rel)
+    for rel in _reconcile_floating_promise_sites(dst):
+        result.total += 1
+        result.fixed.append(rel)
+    for rel in _reconcile_pm_wire_write_resilience(dst):
         result.total += 1
         result.fixed.append(rel)
     if _reconcile_desktop_skin_alias(dst):
@@ -13266,6 +13881,9 @@ def reconcile_tree(
     for rel in _reconcile_ci_runner_budgets(dst):
         result.total += 1
         result.fixed.append(rel)
+    for rel in _reconcile_ci_budgets_js_legs(dst):
+        result.total += 1
+        result.fixed.append(rel)
     for rel in _reconcile_free_runner_parallelism(dst):
         result.total += 1
         result.fixed.append(rel)
@@ -13276,6 +13894,9 @@ def reconcile_tree(
         result.total += 1
         result.fixed.append(rel)
     for rel in _reconcile_free_runner_js_lane(dst):
+        result.total += 1
+        result.fixed.append(rel)
+    for rel in _reconcile_js_check_skip_containment(dst):
         result.total += 1
         result.fixed.append(rel)
     for rel in _reconcile_unsigned_darwin_build_env(dst):
@@ -13455,6 +14076,9 @@ def reconcile_tree(
     if _reconcile_catalog_redirect_host_test(dst):
         result.total += 1
         result.fixed.append("tests/nastech_cli/test_plugin_catalog.py")
+    if _reconcile_catalog_ensure_sorted_installed(dst):
+        result.total += 1
+        result.fixed.append("tests/nastech_cli/test_default_plugins_ensure.py")
     # The lost-and-found refusal test reads the module-global CLI refusal the
     # file's own import-time probe cached; on a runner whose only sqlite3 CLI
     # carries the WAL-reset bug the raise takes the WAL branch and never names
@@ -13648,6 +14272,19 @@ def reconcile_tree(
     # rewrite.  Normalize that one hunk after every merge: admission must ask the
     # pinned store with no argument, or a stale bucket variable aborts the run.
     for rel in _reconcile_handoff_admission_origin_final(dst):
+        result.total += 1
+        result.fixed.append(rel)
+    # The bundled-release workflow is fork-preferred in the replay above, so
+    # its retired canary-tag patterns and its missing notary preflight win
+    # their hunks over the synced tree.  Normalize both after every merge,
+    # alongside the smoke workflow's controller-ref guard.
+    for rel in _reconcile_desktop_workflow_canary_tags(dst):
+        result.total += 1
+        result.fixed.append(rel)
+    for rel in _reconcile_desktop_smoke_controller_ref(dst):
+        result.total += 1
+        result.fixed.append(rel)
+    for rel in _reconcile_desktop_workflow_notary_preflight(dst):
         result.total += 1
         result.fixed.append(rel)
     # Upstream's seed constant is dead code upstream -- a published head has
@@ -17001,6 +17638,63 @@ _JS_SKIP_SEAM = (
     "  }\n"
     "  return units.filter((u) => !skip.includes(`${u.pkg}::${u.script}`))\n"
 )
+
+
+def _reconcile_js_check_skip_containment(dst: str) -> list[str]:
+    """Keep the workspace leg's unit skip from leaking into nested runs.
+
+    The fork's JS lane subtracts the desktop UI unit from its workspace leg
+    with ``JS_CHECK_SKIP`` so the ui legs can shard it.  That variable is
+    scoped to the leg, but the runner spawns every unit with the inherited
+    environment, and the ``tests-js`` unit re-spawns the same script to
+    inspect discovery -- where the leaked skip deletes the very unit its
+    shard fixtures are built around (and makes single-unit fixtures fail
+    with an unmatched-skip error).  Strip the variable at both spawns: the
+    test harness stops forwarding it, and child units never receive it, so
+    the leg consumes the skip exactly once and discovery always sees the
+    full unit set.  The leg's own subtraction is unchanged.
+    """
+    fixed: list[str] = []
+    test_rel = "tests-js/run-workspace-checks.test.mjs"
+    text = _reconcile_budget_read(dst, test_rel)
+    if text is not None:
+        stale = "filter(([name]) => name !== 'GITHUB_ACTIONS')"
+        if stale in text:
+            _reconcile_budget_write(
+                dst, test_rel,
+                text.replace(
+                    stale,
+                    "filter(([name]) => name !== 'GITHUB_ACTIONS' && name !== 'JS_CHECK_SKIP')",
+                    1,
+                ),
+            )
+            fixed.append(test_rel)
+    script_rel = ".github/scripts/run-workspace-checks.mjs"
+    script = _reconcile_budget_read(dst, script_rel)
+    if script is not None and "delete env.JS_CHECK_SKIP" not in script:
+        stale = (
+            "    const child = spawn(PNPM, ['--dir', unit.pkg, 'run', unit.script, ...unit.args], {\n"
+            "      // Buffer, and do not inherit. Children that share one stdout\n"
+            "      // interleave their lines, and a failure is then hard to read.\n"
+            "      stdio: ['ignore', 'pipe', 'pipe'],"
+        )
+        if stale in script:
+            _reconcile_budget_write(
+                dst, script_rel,
+                script.replace(
+                    stale,
+                    "    const env = { ...process.env }\n"
+                    "    delete env.JS_CHECK_SKIP\n"
+                    "    const child = spawn(PNPM, ['--dir', unit.pkg, 'run', unit.script, ...unit.args], {\n"
+                    "      // Buffer, and do not inherit. Children that share one stdout\n"
+                    "      // interleave their lines, and a failure is then hard to read.\n"
+                    "      stdio: ['ignore', 'pipe', 'pipe'],\n"
+                    "      env,",
+                    1,
+                ),
+            )
+            fixed.append(script_rel)
+    return fixed
 
 
 def _reconcile_free_runner_js_lane(dst: str) -> list[str]:

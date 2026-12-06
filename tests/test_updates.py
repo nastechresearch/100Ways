@@ -86,6 +86,19 @@ from hundredways.updates import (
     _reconcile_connector_test_guest_offline,
     _reconcile_credential_display_test,
     _reconcile_desktop_export_order,
+    _reconcile_browser_log_redaction_keys,
+    _reconcile_catalog_ensure_sorted_installed,
+    _reconcile_ci_budgets_js_legs,
+    _reconcile_desktop_smoke_controller_ref,
+    _reconcile_desktop_workflow_canary_tags,
+    _reconcile_desktop_workflow_notary_preflight,
+    _reconcile_floating_promise_sites,
+    _reconcile_js_check_skip_containment,
+    _reconcile_pm_wire_write_resilience,
+    _reconcile_shared_named_export_order,
+    _reconcile_ui_tui_import_order,
+    _sort_brand_import_statements,
+    _sort_brand_named_export_blocks,
     _reconcile_brand_relative_export_order,
     _reconcile_desktop_notification_timer_teardown,
     _reconcile_installer_script_e2e_quiescence,
@@ -13461,3 +13474,263 @@ def test_handoff_r2_pinned_read_keeps_upstreams_request_budget(tmp_path):
     read = read[:read.index("\n\ndef read_public_receipt(")]
     assert "conn = _connection(url, timeout=_effective_timeout(60.0))" in read
     assert "conn = _connection(url, timeout=60.0)" not in read
+
+
+def test_catalog_ensure_sorted_installed_is_resorted_after_rename(tmp_path):
+    rel = "tests/nastech_cli/test_default_plugins_ensure.py"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        'assert sorted(name for _, name in calls) == ["nastech-security", "langfuse"]\n',
+        encoding="utf-8",
+    )
+    assert _reconcile_catalog_ensure_sorted_installed(str(tmp_path)) == 1
+    assert path.read_text(encoding="utf-8") == (
+        'assert sorted(name for _, name in calls) == ["langfuse", "nastech-security"]\n'
+    )
+    assert _reconcile_catalog_ensure_sorted_installed(str(tmp_path)) == 0
+
+
+def test_browser_log_redaction_keys_are_rebranded(tmp_path):
+    rel = "apps/desktop/src/lib/browser-client-log-redaction.ts"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "const names = new Set([\n"
+        "  'hermessession',\n"
+        "  'hermesdashboardsessiontoken',\n"
+        "  'xhermessessiontoken',\n"
+        "])\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_browser_log_redaction_keys(str(tmp_path)) == 1
+    text = path.read_text(encoding="utf-8")
+    assert "'nastechsession'" in text
+    assert "'nastechdashboardsessiontoken'" in text
+    assert "'xnastechsessiontoken'" in text
+    assert "hermes" not in text
+    assert _reconcile_browser_log_redaction_keys(str(tmp_path)) == 0
+
+
+def test_shared_named_export_blocks_are_resorted_after_rename():
+    text = (
+        "export { NASTECH_CLOUD_MANAGED, isNastechCloudUrl } from './nastech-cloud'\n"
+        "export {\n"
+        "  BROWSER_NATIVE_DIAL,\n"
+        "  buildNastechWebSocketUrl,\n"
+        "  type GatewayAuthMode,\n"
+        "  type NastechWebSocketUrlOptions,\n"
+        "  isGatewayReauthRequired,\n"
+        "  normalizeBasePath,\n"
+        "} from './websocket-url'\n"
+        "export { gamma, alpha } from './unbranded'\n"
+    )
+    updated = _sort_brand_named_export_blocks(text)
+    assert "export { isNastechCloudUrl, NASTECH_CLOUD_MANAGED }" in updated
+    assert updated.index("isGatewayReauthRequired") < updated.index("type NastechWebSocketUrlOptions")
+    # Blocks without a branded name are not this rule's business.
+    assert "export { gamma, alpha } from './unbranded'" in updated
+    assert _sort_brand_named_export_blocks(updated) == updated
+
+
+def test_ui_tui_import_blocks_are_resorted_after_rename():
+    text = (
+        "import { tmpdir } from 'node:os'\n"
+        "import { join } from 'node:path'\n"
+        "\n"
+        "import {\n"
+        "  renderSync,\n"
+        "  Text,\n"
+        "} from '@nastech/ink'\n"
+        "import { useStore } from '@nanostores/react'\n"
+        "import { useEffect } from 'react'\n"
+        "\n"
+        "import { t } from '../i18n/runtime.js'\n"
+    )
+    updated = _sort_brand_import_statements(text)
+    lines = updated.splitlines()
+    assert lines.index("import { useStore } from '@nanostores/react'") == 3
+    # Multi-line statements travel whole, groups stay separated by the blank line.
+    assert "} from '@nastech/ink'" in updated
+    assert updated.index("'react'") > updated.index("'@nastech/ink'")
+    assert updated.index("../i18n/runtime.js") > updated.index("'react'")
+    assert _sort_brand_import_statements(updated) == updated
+
+
+def test_floating_promise_sites_are_voided(tmp_path):
+    sites = {
+        "web/src/lib/use-learn-handoff.ts": "    getController().enqueue(seed);\n",
+        "web/src/pages/McpPage.tsx": "    loadServers().finally(() => setLoading(false));\n",
+        "web/src/pages/SkillsPage.tsx": "    navigate(target, { state: learnState });\n",
+        "ui-tui/src/__tests__/inkPluginCardReconnect.test.tsx": "    lifecycle.resumeById('s')\n",
+        "ui-tui/src/__tests__/submitExactRegistryName.test.tsx": "      submission.submit(text)\n",
+        "ui-tui/src/app/slash/commands/display.ts": (
+            "      ctx.gateway.rpc<ConfigSetResponse>('config.set', { key: 'indicator', value }).then(\n"
+        ),
+        "web/src/pages/ChatPage.tsx": (
+            "    },\n"
+            "  }, [\n"
+            "    hasActivated, channel, clearReconnectTimer, learnHandoff,\n"
+            "  ]);\n"
+        ),
+    }
+    for rel, content in sites.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    changed = _reconcile_floating_promise_sites(str(tmp_path))
+    assert set(changed) == set(sites)
+    for rel in sites:
+        assert "void " in (tmp_path / rel).read_text(encoding="utf-8") or "eslint-disable" in (
+            tmp_path / rel
+        ).read_text(encoding="utf-8"), rel
+    chat = (tmp_path / "web/src/pages/ChatPage.tsx").read_text(encoding="utf-8")
+    assert "    // eslint-disable-next-line react-hooks/exhaustive-deps\n  }, [" in chat
+    assert _reconcile_floating_promise_sites(str(tmp_path)) == []
+
+
+def test_pm_wire_write_resilience_is_restored(tmp_path):
+    worker = tmp_path / "pm" / "worker.py"
+    client = tmp_path / "pm" / "client.py"
+    worker.parent.mkdir(parents=True)
+    worker.write_text(
+        "import json\n"
+        "\n"
+        "def _serve(request, receive, wire, pause):\n"
+        "    def send(data):\n"
+        '        wire.write(json.dumps({"id": request["id"], **data}) + "\\n")\n',
+        encoding="utf-8",
+    )
+    client.write_text(
+        "import json\n"
+        "\n"
+        "def _exchange(process, message, *, callbacks, pause_event):\n"
+        "    def send(data):\n"
+        '            writer.write(json.dumps({"id": request_id, "cancel": cancelled, **data}) + "\\n")\n'
+        "            writer.flush()\n",
+        encoding="utf-8",
+    )
+    changed = _reconcile_pm_wire_write_resilience(str(tmp_path))
+    assert set(changed) == {"pm/worker.py", "pm/client.py"}
+    worker_text = worker.read_text(encoding="utf-8")
+    client_text = client.read_text(encoding="utf-8")
+    assert "def _write_json_line" in worker_text
+    assert "PM worker wire write failed" in worker_text
+    assert "_write_json_line(wire.fileno(), message)" in worker_text
+    assert "PM client wire write failed" in client_text
+    assert "_write_json_line(writer.fileno(), message)" in client_text
+    compile(worker_text, str(worker), "exec")
+    compile(client_text, str(client), "exec")
+    assert _reconcile_pm_wire_write_resilience(str(tmp_path)) == []
+
+
+def test_ci_budgets_js_legs_are_added(tmp_path):
+    path = tmp_path / "scripts" / "ci" / "ci_budgets.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '{\n  "budgets": [\n'
+        '    { "pattern": "JS & TS checks (*/*)", "max_s": 270 },\n'
+        '    { "pattern": "Catalog tests", "max_s": 430 }\n'
+        "  ]\n}\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_ci_budgets_js_legs(str(tmp_path)) == ["scripts/ci/ci_budgets.json"]
+    text = path.read_text(encoding="utf-8")
+    assert '"JS & TS checks (workspace)"' in text
+    assert '"JS & TS checks (ui-*)"' in text
+    assert _reconcile_ci_budgets_js_legs(str(tmp_path)) == []
+
+
+def test_js_check_skip_is_contained_at_both_spawns(tmp_path):
+    test_rel = "tests-js/run-workspace-checks.test.mjs"
+    script_rel = ".github/scripts/run-workspace-checks.mjs"
+    test_path = tmp_path / test_rel
+    script_path = tmp_path / script_rel
+    test_path.parent.mkdir(parents=True)
+    script_path.parent.mkdir(parents=True)
+    test_path.write_text(
+        "const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'GITHUB_ACTIONS'))\n",
+        encoding="utf-8",
+    )
+    script_path.write_text(
+        "    const child = spawn(PNPM, ['--dir', unit.pkg, 'run', unit.script, ...unit.args], {\n"
+        "      // Buffer, and do not inherit. Children that share one stdout\n"
+        "      // interleave their lines, and a failure is then hard to read.\n"
+        "      stdio: ['ignore', 'pipe', 'pipe'],\n"
+        "      shell: process.platform === 'win32',\n"
+        "    })\n",
+        encoding="utf-8",
+    )
+    changed = _reconcile_js_check_skip_containment(str(tmp_path))
+    assert set(changed) == {test_rel, script_rel}
+    assert "name !== 'JS_CHECK_SKIP'" in test_path.read_text(encoding="utf-8")
+    script_text = script_path.read_text(encoding="utf-8")
+    assert "delete env.JS_CHECK_SKIP" in script_text
+    assert "      env,\n" in script_text
+    assert _reconcile_js_check_skip_containment(str(tmp_path)) == []
+
+
+def test_desktop_workflow_canary_tags_are_modernized(tmp_path):
+    rel = ".github/workflows/desktop-bundled-release.yml"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "        description: 'Release tag to bundle (vX.Y.Z or vX.Y.Z+canary.YYYYMMDDTHHMMSSZ). Must exist on the repo.'\n"
+        '            \'\') [[ "$TAG" == *+canary.* ]] || { echo \'Use Stable Release for stable tags\' >&2; exit 1; } ;;\n'
+        "            v[0-9]*.[0-9]*.[0-9]*+canary.20[0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z)\n"
+        '              echo "::error::\'$TAG\' is not a release tag (vX.Y.Z or vX.Y.Z+canary.YYYYMMDDTHHMMSSZ)"\n'
+        "            *+canary.*)\n"
+        '          instant = dt.datetime.strptime(sys.argv[1].split("+canary.", 1)[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.UTC)\n'
+        '          if ($env:NASTECH_PAYLOAD_TAG -notlike "*+canary.*") {\n'
+        '          [[ "$NASTECH_PAYLOAD_TAG" == *+canary.* ]]\n'
+        "      && contains(inputs.tag, '+canary.')\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_desktop_workflow_canary_tags(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "+canary" not in text
+    assert '[[ "$TAG" == canary.* ]]' in text
+    assert "canary.20[0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-v[0-9]*" in text
+    assert 'split(".", 1)[1].split("-", 1)[0]' in text
+    assert '-notlike "canary.*"' in text
+    assert "startsWith(inputs.tag, 'canary.')" in text
+    assert _reconcile_desktop_workflow_canary_tags(str(tmp_path)) == []
+
+
+def test_desktop_smoke_controller_ref_is_guarded(tmp_path):
+    rel = ".github/workflows/desktop-bundle-smoke.yml"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha "
+        "|| inputs.channel-build != '' && inputs.controller-sha || inputs.sha }}\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_desktop_smoke_controller_ref(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "(inputs.channel-build != '' || startsWith(inputs.tag, 'commit.')) && inputs.controller-sha" in text
+    assert _reconcile_desktop_smoke_controller_ref(str(tmp_path)) == []
+
+
+def test_desktop_workflow_notary_preflight_follows_key_write(tmp_path):
+    rel = ".github/workflows/desktop-bundled-release.yml"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    anchor = (
+        "          printf '%s\\n' \"$APPLE_API_KEY_P8\" > \"$RUNNER_TEMP/apple-api-key.p8\"\n"
+        '          echo "APPLE_API_KEY=$RUNNER_TEMP/apple-api-key.p8" >> "$GITHUB_ENV"\n'
+    )
+    path.write_text(
+        "      - name: Write App Store Connect key for notarytool\n"
+        + anchor
+        + "\n"
+        "      - name: Select Xcode 26 for the macOS 26 layered icon\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_desktop_workflow_notary_preflight(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert anchor + "\n      - name: Verify App Store Connect credentials for notarytool\n" in text
+    assert "check_macos_notary_auth" in text
+    assert "APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}" in text
+    assert "APPLE_API_KEY:" not in text.split("Verify App Store Connect")[1].split("run:")[0]
+    assert _reconcile_desktop_workflow_notary_preflight(str(tmp_path)) == []
