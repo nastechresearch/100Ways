@@ -11471,6 +11471,7 @@ def _dependency_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
 
 def _resolve_hunks_taking_ours_keep_manifest_deps(
     text: str, dst: str,
+    pinned: tuple[tuple[str, str], ...] = (),
 ) -> tuple[str, bool]:
     """Take the branded side of each hunk, but keep fork dependency entries the
     candidate's manifests still declare.
@@ -11481,7 +11482,40 @@ def _resolve_hunks_taking_ours_keep_manifest_deps(
     them and ``pnpm install --frozen-lockfile`` reports an importer specifier
     mismatch.  Only entries declared by the candidate's own manifest are kept;
     a missing manifest makes the hunk unresolved.
+
+    One exception outside the importers: a hunk whose fork side is entirely
+    entries for a pinned package -- ``pinned`` holds the (name, version) pairs
+    the fork's lockfile overrides force, such as glob 14.0.3 -- takes the fork
+    side.  Those entries are the override's own result (the packages and
+    snapshots entries for the forced version, and snapshot dependency lines
+    naming it); taking ours would keep the override while dropping the very
+    package it resolves to, and the frozen install would refuse the lock.
     """
+
+    def _is_pinned_fork_side(block: list[str]) -> bool:
+        if not pinned:
+            return False
+        seen_entry = False
+        for raw in block:
+            line = raw.rstrip("\n")
+            if not line.strip():
+                continue
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 2 and stripped.endswith(":") and "@" in stripped:
+                if any(stripped[:-1] == f"{name}@{version}"
+                       for name, version in pinned):
+                    seen_entry = True
+                    continue
+                return False
+            if any(stripped == f"{name}: {version}"
+                   for name, version in pinned):
+                seen_entry = True
+                continue
+            if seen_entry and indent > 2:
+                continue
+            return False
+        return seen_entry
     lines = text.splitlines(keepends=True)
     out: list[str] = []
     index = 0
@@ -11510,14 +11544,19 @@ def _resolve_hunks_taking_ours_keep_manifest_deps(
         if separator >= len(lines) or end >= len(lines):
             out.extend(lines[index:])
             return "".join(out), True
-        out.extend(lines[index + 1:separator])
+        fork_block = lines[separator + 1:end]
         if in_importers and importer:
-            for key, block in _dependency_blocks(lines[separator + 1:end]):
+            out.extend(lines[index + 1:separator])
+            for key, block in _dependency_blocks(fork_block):
                 declared = _manifest_declares(dst, importer, key)
                 if declared is None:
                     return "".join(out + lines[index:]), True
                 if declared:
                     out.extend(block)
+        elif _is_pinned_fork_side(fork_block):
+            out.extend(fork_block)
+        else:
+            out.extend(lines[index + 1:separator])
         index = end + 1
     return "".join(out), False
 
@@ -11547,40 +11586,16 @@ def _resolve_pnpm_lock_divergence(
     fork_pins = ("glob@>=9: 14.0.3", "minimatch@>=7: 11.0.4")
     if not all(pin in theirs for pin in fork_pins):
         return None
-    # If the candidate's lockfile lacks the fork's security pins, add them
-    # directly to the overrides text.  The pins are version constraints that do
-    # not change locked packages but are required for ``pnpm install
-    # --frozen-lockfile`` to succeed on the fork's tree; the branded candidate
-    # must carry them too.  We modify the raw YAML text to avoid re-serialization
-    # side-effects that alter the brand-check comparison.
-    #
-    # NOTE: The function _resolve_pnpm_lock_divergence checks for pins in two
-    # formats: the fork pins use "glob@>=9: 14.0.3" format, but the resolution
-    # success check expects "glob@14.0.3" (base version without >= prefix).
-    # We add the base-format pins so the resolution check passes; the fork
-    # pins check above already verified the fork has the prefixed version.
-    if ours:
-        ours_lines = ours.splitlines()
-        # Find the line before 'importers:' (the overrides section ends there)
-        insert_idx = None
-        for i, line in enumerate(ours_lines):
-            if line.strip() == 'importers:':
-                insert_idx = i  # insert before this line
-                break
-        if insert_idx is not None and insert_idx > 0:
-            # Insert the base-format pins (without >= prefix) before importers
-            # The resolution check expects "glob@14.0.3" and "minimatch@11.0.4"
-            pin_entries = [
-                "  glob@14.0.3",
-                "  minimatch@11.0.4",
-            ]
-            # Insert after any blank line at insert_idx-1, or at insert_idx itself
-            insert_at = insert_idx
-            if insert_at > 0 and ours_lines[insert_at - 1].strip() == '':
-                insert_at = insert_idx  # insert after the blank line
-            for j, pin_entry in enumerate(pin_entries):
-                ours_lines.insert(insert_at + j, pin_entry)
-            ours = '\n'.join(ours_lines)
+    # The fork's pins reach the result through the merge itself: the
+    # ``glob@>=9: 14.0.3`` / ``minimatch@>=7: 11.0.4`` overrides and their
+    # ``glob@14.0.3:`` / ``minimatch@11.0.4:`` package entries are fork-side
+    # additions the three-way merge unions in, and the checks below verify
+    # both are actually present in the resolution before it is accepted.
+    # Never fabricate pin lines in ``ours`` to satisfy those checks: bare
+    # ``glob@14.0.3`` lines carry no ``: version`` and make the whole lock
+    # unparseable ("while scanning a simple key ... could not find expected
+    # ':'", run 47662003210), which only surfaced once the reconcile gate
+    # passed and the pnpm-deps derivation first read the candidate lock.
     if rules.transform_text(ours) != ours or rules.transform_text(theirs) != theirs:
         return None
     merged, conflict = _merge_fork_edits(ancestor, ours, theirs)
@@ -11604,8 +11619,10 @@ def _resolve_pnpm_lock_divergence(
     if not re.fullmatch(r"\d+\.\d+\.\d+", playwright):
         return None
 
+    pinned = tuple(
+        (pin.split("@", 1)[0], pin.split(": ", 1)[1]) for pin in fork_pins)
     resolved, unresolved = _resolve_hunks_taking_ours_keep_manifest_deps(
-        merged, dst)
+        merged, dst, pinned)
     if unresolved or "<<<<<<<" in resolved or ">>>>>>>" in resolved:
         return None
     if f"'@playwright/test@{playwright}':" not in resolved:
@@ -11614,7 +11631,10 @@ def _resolve_pnpm_lock_divergence(
         return None
     if not all(pin in resolved for pin in fork_pins):
         return None
-    if "glob@14.0.3" not in resolved or "minimatch@11.0.4" not in resolved:
+    # Entry keys with their colon, not bare substrings: a fabricated bare
+    # ``glob@14.0.3`` line satisfied the substring form while leaving the
+    # lock unparseable and the pinned package missing.
+    if not all(f"{name}@{version}:" in resolved for name, version in pinned):
         return None
     if rules.transform_text(resolved) != resolved:
         return None

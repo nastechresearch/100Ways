@@ -10465,10 +10465,11 @@ _LOCK_FORK = _LOCK_BASE.replace(
 
 
 def _lock_merge_tree(tmp_path, upstream_text=_LOCK_UPSTREAM,
-                     fork_text=_LOCK_FORK, playwright="1.65.0"):
+                     fork_text=_LOCK_FORK, playwright="1.65.0",
+                     base_text=_LOCK_BASE):
     dst, fork, hermes = _merge_tree(
         tmp_path, upstream_text, fork_text,
-        rel="pnpm-lock.yaml", base_text=_LOCK_BASE)
+        rel="pnpm-lock.yaml", base_text=base_text)
     for rel, group, deps in (
         ("apps/desktop/package.json", "dependencies",
          {"@playwright/test": playwright, "@nastech/shared": "workspace:*"}),
@@ -10483,6 +10484,8 @@ def _lock_merge_tree(tmp_path, upstream_text=_LOCK_UPSTREAM,
 
 def test_pnpm_lock_collision_follows_the_candidate_manifests(tmp_path):
     """The fork's stale dependency region must not override upstream's bump."""
+    import yaml
+
     rules = BrandingRules()
     for text in (_LOCK_BASE, _LOCK_UPSTREAM, _LOCK_FORK):
         assert rules.transform_text(text) == text
@@ -10504,6 +10507,7 @@ def test_pnpm_lock_collision_follows_the_candidate_manifests(tmp_path):
     assert "minimatch@11.0.4:" in text
     assert "      '@nastech/shared':" in text
     assert "<<<<<<<" not in text
+    yaml.safe_load(text)  # the resolved lock must parse, not just string-match
 
 
 # Force a hunk collision the way the real fork did: both sides edited the
@@ -10528,6 +10532,102 @@ def test_pnpm_lock_conflict_takes_the_candidate_manifests_side(tmp_path):
     assert "minimatch@>=7: 11.0.4" in text
     assert "      '@nastech/shared':" in text
     assert "<<<<<<<" not in text
+
+
+# The fork's glob override in a genuine three-way collision: baseline resolved
+# glob@11.0.0, upstream bumped it to 13.0.7, the fork's glob@>=9 pin forces
+# 14.0.3.  The packages and snapshots entries for glob collide on all three
+# sides, so taking ours would keep the override line while dropping the very
+# package it resolves to (and an earlier attempt to satisfy the presence
+# check by inserting bare ``glob@14.0.3`` lines made the lock unparseable --
+# run 47662003210, yq ScannerError at the inserted lines).
+_LOCK_GLOB_BASE = """lockfileVersion: '9.0'
+
+overrides:
+  lodash: 4.17.21
+
+importers:
+  apps/desktop:
+    dependencies:
+      '@playwright/test':
+        specifier: 1.64.0
+        version: 1.64.0
+
+packages:
+
+  '@playwright/test@1.64.0':
+    resolution: {integrity: sha512-old}
+
+  glob@11.0.0:
+    resolution: {integrity: sha512-glob11}
+
+  minimatch@9.0.9:
+    resolution: {integrity: sha512-minimatch9}
+
+  zzz-tail:
+    resolution: {integrity: sha512-tail}
+
+snapshots:
+
+  '@playwright/test@1.64.0':
+    dependencies:
+      glob: 11.0.0
+
+  glob@11.0.0:
+    dependencies:
+      minimatch: 9.0.9
+
+  minimatch@9.0.9: {}
+
+  zzz-tail: {}
+
+"""
+
+_LOCK_GLOB_UPSTREAM = (
+    _LOCK_GLOB_BASE.replace("1.64.0", "1.65.0").replace("glob@11.0.0", "glob@13.0.7")
+    .replace("glob: 11.0.0", "glob: 13.0.7")
+)
+
+_LOCK_GLOB_FORK = (
+    _LOCK_GLOB_BASE.replace(
+        "  lodash: 4.17.21",
+        "  glob@>=9: 14.0.3\n  minimatch@>=7: 11.0.4\n  lodash: 4.17.21",
+    ).replace("glob@11.0.0", "glob@14.0.3").replace("sha512-glob11", "sha512-glob14")
+    .replace("glob: 11.0.0", "glob: 14.0.3").replace("minimatch: 9.0.9", "minimatch: 11.0.4")
+    .replace("minimatch@9.0.9", "minimatch@11.0.4")
+)
+
+
+def test_pnpm_lock_glob_collision_keeps_the_pinned_entry_and_parses(tmp_path):
+    """The override's own packages/snapshots entries survive the collision."""
+    import yaml
+
+    rules = BrandingRules()
+    for text in (_LOCK_GLOB_BASE, _LOCK_GLOB_UPSTREAM, _LOCK_GLOB_FORK):
+        assert rules.transform_text(text) == text
+
+    dst, fork, hermes = _lock_merge_tree(
+        tmp_path, upstream_text=_LOCK_GLOB_UPSTREAM,
+        fork_text=_LOCK_GLOB_FORK, base_text=_LOCK_GLOB_BASE)
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+
+    assert unresolved == []
+    assert fixed == ["pnpm-lock.yaml"]
+    text = (Path(dst) / "pnpm-lock.yaml").read_text()
+    assert "<<<<<<<" not in text and ">>>>>>>" not in text
+    # The produced lock must PARSE: bare pin lines without ": version" once
+    # satisfied string checks while the pnpm-deps derivation died on them.
+    doc = yaml.safe_load(text)
+    assert doc["overrides"]["glob@>=9"] == "14.0.3"
+    assert doc["overrides"]["minimatch@>=7"] == "11.0.4"
+    assert "glob@14.0.3" in doc["packages"]
+    assert "minimatch@11.0.4" in doc["packages"]
+    assert "glob@13.0.7" not in doc["packages"]
+    assert "glob@11.0.0" not in doc["packages"]
+    assert doc["snapshots"]["glob@14.0.3"]["dependencies"]["minimatch"] == "11.0.4"
+    assert doc["snapshots"]["@playwright/test@1.65.0"]["dependencies"]["glob"] == "14.0.3"
+    assert "'@playwright/test@1.65.0':" in text
 
 
 # Built programmatically so a literal conflict marker never appears in this
