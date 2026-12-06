@@ -13615,6 +13615,7 @@ def test_pm_wire_write_resilience_is_restored(tmp_path):
     worker_text = worker.read_text(encoding="utf-8")
     client_text = client.read_text(encoding="utf-8")
     assert "def _write_json_line" in worker_text
+    assert "    import os\n" in worker_text
     assert "PM worker wire write failed" in worker_text
     assert "_write_json_line(wire.fileno(), message)" in worker_text
     assert "PM client wire write failed" in client_text

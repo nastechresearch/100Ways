@@ -1804,6 +1804,8 @@ def _pm_wire_write_helper(component: str) -> str:
     return (
         "def _write_json_line(fd: int, message: dict) -> None:\n"
         "    import errno as _errno\n"
+        "    import os\n"
+        "    import sys\n"
         "    import time\n"
         "\n"
         '    if sys.platform == "win32":\n'
