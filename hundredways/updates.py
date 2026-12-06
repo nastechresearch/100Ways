@@ -27,7 +27,6 @@ import difflib
 import hashlib
 import hmac
 import json
-import yaml
 import os
 import re
 import shutil
@@ -11472,6 +11471,7 @@ def _dependency_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
 
 def _resolve_hunks_taking_ours_keep_manifest_deps(
     text: str, dst: str,
+    pinned: tuple[tuple[str, str], ...] = (),
 ) -> tuple[str, bool]:
     """Take the branded side of each hunk, but keep fork dependency entries the
     candidate's manifests still declare.
@@ -11482,7 +11482,40 @@ def _resolve_hunks_taking_ours_keep_manifest_deps(
     them and ``pnpm install --frozen-lockfile`` reports an importer specifier
     mismatch.  Only entries declared by the candidate's own manifest are kept;
     a missing manifest makes the hunk unresolved.
+
+    One exception outside the importers: a hunk whose fork side is entirely
+    entries for a pinned package -- ``pinned`` holds the (name, version) pairs
+    the fork's lockfile overrides force, such as glob 14.0.3 -- takes the fork
+    side.  Those entries are the override's own result (the packages and
+    snapshots entries for the forced version, and snapshot dependency lines
+    naming it); taking ours would keep the override while dropping the very
+    package it resolves to, and the frozen install would refuse the lock.
     """
+
+    def _is_pinned_fork_side(block: list[str]) -> bool:
+        if not pinned:
+            return False
+        seen_entry = False
+        for raw in block:
+            line = raw.rstrip("\n")
+            if not line.strip():
+                continue
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 2 and stripped.endswith(":") and "@" in stripped:
+                if any(stripped[:-1] == f"{name}@{version}"
+                       for name, version in pinned):
+                    seen_entry = True
+                    continue
+                return False
+            if any(stripped == f"{name}: {version}"
+                   for name, version in pinned):
+                seen_entry = True
+                continue
+            if seen_entry and indent > 2:
+                continue
+            return False
+        return seen_entry
     lines = text.splitlines(keepends=True)
     out: list[str] = []
     index = 0
@@ -11511,14 +11544,19 @@ def _resolve_hunks_taking_ours_keep_manifest_deps(
         if separator >= len(lines) or end >= len(lines):
             out.extend(lines[index:])
             return "".join(out), True
-        out.extend(lines[index + 1:separator])
+        fork_block = lines[separator + 1:end]
         if in_importers and importer:
-            for key, block in _dependency_blocks(lines[separator + 1:end]):
+            out.extend(lines[index + 1:separator])
+            for key, block in _dependency_blocks(fork_block):
                 declared = _manifest_declares(dst, importer, key)
                 if declared is None:
                     return "".join(out + lines[index:]), True
                 if declared:
                     out.extend(block)
+        elif _is_pinned_fork_side(fork_block):
+            out.extend(fork_block)
+        else:
+            out.extend(lines[index + 1:separator])
         index = end + 1
     return "".join(out), False
 
@@ -11548,40 +11586,16 @@ def _resolve_pnpm_lock_divergence(
     fork_pins = ("glob@>=9: 14.0.3", "minimatch@>=7: 11.0.4")
     if not all(pin in theirs for pin in fork_pins):
         return None
-    # If the candidate's lockfile lacks the fork's security pins, add them
-    # directly to the overrides text.  The pins are version constraints that do
-    # not change locked packages but are required for ``pnpm install
-    # --frozen-lockfile`` to succeed on the fork's tree; the branded candidate
-    # must carry them too.  We modify the raw YAML text to avoid re-serialization
-    # side-effects that alter the brand-check comparison.
-    #
-    # NOTE: The function _resolve_pnpm_lock_divergence checks for pins in two
-    # formats: the fork pins use "glob@>=9: 14.0.3" format, but the resolution
-    # success check expects "glob@14.0.3" (base version without >= prefix).
-    # We add the base-format pins so the resolution check passes; the fork
-    # pins check above already verified the fork has the prefixed version.
-    if ours:
-        ours_lines = ours.splitlines()
-        # Find the line before 'importers:' (the overrides section ends there)
-        insert_idx = None
-        for i, line in enumerate(ours_lines):
-            if line.strip() == 'importers:':
-                insert_idx = i  # insert before this line
-                break
-        if insert_idx is not None and insert_idx > 0:
-            # Insert the base-format pins (without >= prefix) before importers
-            # The resolution check expects "glob@14.0.3" and "minimatch@11.0.4"
-            pin_entries = [
-                "  glob@14.0.3",
-                "  minimatch@11.0.4",
-            ]
-            # Insert after any blank line at insert_idx-1, or at insert_idx itself
-            insert_at = insert_idx
-            if insert_at > 0 and ours_lines[insert_at - 1].strip() == '':
-                insert_at = insert_idx  # insert after the blank line
-            for j, pin_entry in enumerate(pin_entries):
-                ours_lines.insert(insert_at + j, pin_entry)
-            ours = '\n'.join(ours_lines)
+    # The fork's pins reach the result through the merge itself: the
+    # ``glob@>=9: 14.0.3`` / ``minimatch@>=7: 11.0.4`` overrides and their
+    # ``glob@14.0.3:`` / ``minimatch@11.0.4:`` package entries are fork-side
+    # additions the three-way merge unions in, and the checks below verify
+    # both are actually present in the resolution before it is accepted.
+    # Never fabricate pin lines in ``ours`` to satisfy those checks: bare
+    # ``glob@14.0.3`` lines carry no ``: version`` and make the whole lock
+    # unparseable ("while scanning a simple key ... could not find expected
+    # ':'", run 47662003210), which only surfaced once the reconcile gate
+    # passed and the pnpm-deps derivation first read the candidate lock.
     if rules.transform_text(ours) != ours or rules.transform_text(theirs) != theirs:
         return None
     merged, conflict = _merge_fork_edits(ancestor, ours, theirs)
@@ -11605,8 +11619,10 @@ def _resolve_pnpm_lock_divergence(
     if not re.fullmatch(r"\d+\.\d+\.\d+", playwright):
         return None
 
+    pinned = tuple(
+        (pin.split("@", 1)[0], pin.split(": ", 1)[1]) for pin in fork_pins)
     resolved, unresolved = _resolve_hunks_taking_ours_keep_manifest_deps(
-        merged, dst)
+        merged, dst, pinned)
     if unresolved or "<<<<<<<" in resolved or ">>>>>>>" in resolved:
         return None
     if f"'@playwright/test@{playwright}':" not in resolved:
@@ -11615,7 +11631,10 @@ def _resolve_pnpm_lock_divergence(
         return None
     if not all(pin in resolved for pin in fork_pins):
         return None
-    if "glob@14.0.3" not in resolved or "minimatch@11.0.4" not in resolved:
+    # Entry keys with their colon, not bare substrings: a fabricated bare
+    # ``glob@14.0.3`` line satisfied the substring form while leaving the
+    # lock unparseable and the pinned package missing.
+    if not all(f"{name}@{version}:" in resolved for name, version in pinned):
         return None
     if rules.transform_text(resolved) != resolved:
         return None
@@ -12325,6 +12344,37 @@ def _ratchet_waiver_prefix(rel: str) -> str | None:
     return None
 
 
+def _ratchet_merge_allow_rules(line: str, wanted: list[str]) -> str:
+    """Merge missing rules into an existing ``health: allow`` comment.
+
+    A line can already carry a waiver for a different rule (written by a
+    previous sync or by hand); the ratchet then blocks on a new rule at the
+    same site.  Skipping would leave the new rule uncovered and the
+    verification re-run would fail ("waived sites did not silence the
+    ratchet"); layering a second ``health: allow`` would make the first
+    comment the only one ``apply_allows`` reads.  Merging keeps one comment
+    that names every rule the line is waived for.
+    """
+    m = _HEALTH_ALLOW_MARK.search(line)
+    if not m:
+        return line
+    tail = line[m.end():]
+    sep = " -- "
+    if sep in tail:
+        rules_part, reason_part = tail.split(sep, 1)
+        suffix = sep + reason_part
+    else:
+        rules_part, suffix = tail, ""
+    existing = [r.strip() for r in re.split(r"[\s,]+", rules_part.strip()) if r.strip()]
+    merged = list(existing)
+    for rule in wanted:
+        if rule not in merged:
+            merged.append(rule)
+    if merged == existing:
+        return line
+    return line[:m.end()] + " " + ", ".join(merged) + suffix
+
+
 def _ratchet_insert_waivers(
     text: str, rel: str, lines_wanted: dict[int, list[str]],
 ) -> str:
@@ -12339,10 +12389,31 @@ def _ratchet_insert_waivers(
     comment may not follow one); then the waiver rides the comment-only line
     above, the other position ``_allow_lines`` accepts.  Insertion runs
     bottom-up so an inserted line never shifts a line number still to be
-    answered.  A line that already carries a waiver is left alone -- the
-    caller's verification re-run settles any coverage it lacks, and layering
-    a second ``health: allow`` onto one line would leave the first comment's
-    rule list the only one ``apply_allows`` reads.
+    answered.  A line that already carries a waiver is merged, not skipped
+    and not duplicated: a prior waiver may cover a different rule than the
+    one the ratchet now blocks on, and a second ``health: allow`` comment
+    would leave the first comment's rule list the only one ``apply_allows``
+    reads.
+
+    Slash-prefix (TypeScript/JavaScript) files are the exception to the
+    trailing form, and the reader is why: the fork's TS measurer collects
+    allow comments from node trivia (``allowComments`` in ``ts_units.mjs``:
+    leading ranges of each node, trailing ranges of each node end), so a
+    comment appended to a declaration-opening line -- ``const f = async (``
+    or ``const f = (...) => {`` -- is seen by nobody.  No node ends between
+    that line's last token and the end of the line, and the comment is not
+    leading trivia of any node the collector reaches, so ``apply_allows``
+    never silences the finding and the verification re-run blocks on the
+    same line again ("waived sites did not silence the ratchet").  A
+    comment-only line directly above the finding IS collected (leading
+    trivia of the declaration) and is the other position ``_allow_lines``
+    accepts -- where the fork writes its own TS waivers.  Slash files
+    therefore always take the line above, merging into a comment-only
+    waiver already sitting there when one is, and never into a trailing
+    comment on the finding line itself, whose visibility the writer
+    cannot establish without re-implementing the measurer.  Hash-prefix
+    files keep the trailing form: the fork's Python reader tokenizes every
+    comment on the line, declaration lines included.
     """
     prefix = _ratchet_waiver_prefix(rel)
     if prefix is None:
@@ -12358,7 +12429,20 @@ def _ratchet_insert_waivers(
             raise CodeHealthRatchetError(
                 f"{rel}:{line_no} is outside the file the ratchet measured; "
                 "the tree changed under the ratchet's answer")
+        if prefix == "//" and wanted != ["FILE_LINES"]:
+            above = index - 1
+            if (above >= 0 and out[above].lstrip().startswith("//")
+                    and _HEALTH_ALLOW_MARK.search(out[above])):
+                out[above] = _ratchet_merge_allow_rules(out[above], wanted)
+                continue
+            indent = out[index][:len(out[index]) - len(out[index].lstrip())]
+            rules_txt = ", ".join(wanted)
+            out.insert(
+                index,
+                f"{indent}{prefix} health: allow {rules_txt} -- {HEALTH_WAIVER_REASON}")
+            continue
         if _HEALTH_ALLOW_MARK.search(out[index]):
+            out[index] = _ratchet_merge_allow_rules(out[index], wanted)
             continue
         rules_txt = ", ".join(wanted)
         comment = f"{prefix} health: allow {rules_txt} -- {HEALTH_WAIVER_REASON}"
@@ -12371,6 +12455,12 @@ def _ratchet_insert_waivers(
     if file_lines and out and not _HEALTH_ALLOW_MARK.search("".join(out[:5])):
         top = 1 if out[0].startswith("#!") else 0
         out.insert(top, f"{prefix} health: allow FILE_LINES -- {HEALTH_WAIVER_REASON}")
+    elif file_lines and out:
+        # merge FILE_LINES into an existing allow comment within the first 5 lines
+        for i in range(min(5, len(out))):
+            if _HEALTH_ALLOW_MARK.search(out[i]):
+                out[i] = _ratchet_merge_allow_rules(out[i], ["FILE_LINES"])
+                break
     text = "\n".join(out)
     if text.endswith("\n") or not text:
         return text

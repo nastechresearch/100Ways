@@ -10465,10 +10465,11 @@ _LOCK_FORK = _LOCK_BASE.replace(
 
 
 def _lock_merge_tree(tmp_path, upstream_text=_LOCK_UPSTREAM,
-                     fork_text=_LOCK_FORK, playwright="1.65.0"):
+                     fork_text=_LOCK_FORK, playwright="1.65.0",
+                     base_text=_LOCK_BASE):
     dst, fork, hermes = _merge_tree(
         tmp_path, upstream_text, fork_text,
-        rel="pnpm-lock.yaml", base_text=_LOCK_BASE)
+        rel="pnpm-lock.yaml", base_text=base_text)
     for rel, group, deps in (
         ("apps/desktop/package.json", "dependencies",
          {"@playwright/test": playwright, "@nastech/shared": "workspace:*"}),
@@ -10483,6 +10484,8 @@ def _lock_merge_tree(tmp_path, upstream_text=_LOCK_UPSTREAM,
 
 def test_pnpm_lock_collision_follows_the_candidate_manifests(tmp_path):
     """The fork's stale dependency region must not override upstream's bump."""
+    import yaml
+
     rules = BrandingRules()
     for text in (_LOCK_BASE, _LOCK_UPSTREAM, _LOCK_FORK):
         assert rules.transform_text(text) == text
@@ -10504,6 +10507,7 @@ def test_pnpm_lock_collision_follows_the_candidate_manifests(tmp_path):
     assert "minimatch@11.0.4:" in text
     assert "      '@nastech/shared':" in text
     assert "<<<<<<<" not in text
+    yaml.safe_load(text)  # the resolved lock must parse, not just string-match
 
 
 # Force a hunk collision the way the real fork did: both sides edited the
@@ -10528,6 +10532,102 @@ def test_pnpm_lock_conflict_takes_the_candidate_manifests_side(tmp_path):
     assert "minimatch@>=7: 11.0.4" in text
     assert "      '@nastech/shared':" in text
     assert "<<<<<<<" not in text
+
+
+# The fork's glob override in a genuine three-way collision: baseline resolved
+# glob@11.0.0, upstream bumped it to 13.0.7, the fork's glob@>=9 pin forces
+# 14.0.3.  The packages and snapshots entries for glob collide on all three
+# sides, so taking ours would keep the override line while dropping the very
+# package it resolves to (and an earlier attempt to satisfy the presence
+# check by inserting bare ``glob@14.0.3`` lines made the lock unparseable --
+# run 47662003210, yq ScannerError at the inserted lines).
+_LOCK_GLOB_BASE = """lockfileVersion: '9.0'
+
+overrides:
+  lodash: 4.17.21
+
+importers:
+  apps/desktop:
+    dependencies:
+      '@playwright/test':
+        specifier: 1.64.0
+        version: 1.64.0
+
+packages:
+
+  '@playwright/test@1.64.0':
+    resolution: {integrity: sha512-old}
+
+  glob@11.0.0:
+    resolution: {integrity: sha512-glob11}
+
+  minimatch@9.0.9:
+    resolution: {integrity: sha512-minimatch9}
+
+  zzz-tail:
+    resolution: {integrity: sha512-tail}
+
+snapshots:
+
+  '@playwright/test@1.64.0':
+    dependencies:
+      glob: 11.0.0
+
+  glob@11.0.0:
+    dependencies:
+      minimatch: 9.0.9
+
+  minimatch@9.0.9: {}
+
+  zzz-tail: {}
+
+"""
+
+_LOCK_GLOB_UPSTREAM = (
+    _LOCK_GLOB_BASE.replace("1.64.0", "1.65.0").replace("glob@11.0.0", "glob@13.0.7")
+    .replace("glob: 11.0.0", "glob: 13.0.7")
+)
+
+_LOCK_GLOB_FORK = (
+    _LOCK_GLOB_BASE.replace(
+        "  lodash: 4.17.21",
+        "  glob@>=9: 14.0.3\n  minimatch@>=7: 11.0.4\n  lodash: 4.17.21",
+    ).replace("glob@11.0.0", "glob@14.0.3").replace("sha512-glob11", "sha512-glob14")
+    .replace("glob: 11.0.0", "glob: 14.0.3").replace("minimatch: 9.0.9", "minimatch: 11.0.4")
+    .replace("minimatch@9.0.9", "minimatch@11.0.4")
+)
+
+
+def test_pnpm_lock_glob_collision_keeps_the_pinned_entry_and_parses(tmp_path):
+    """The override's own packages/snapshots entries survive the collision."""
+    import yaml
+
+    rules = BrandingRules()
+    for text in (_LOCK_GLOB_BASE, _LOCK_GLOB_UPSTREAM, _LOCK_GLOB_FORK):
+        assert rules.transform_text(text) == text
+
+    dst, fork, hermes = _lock_merge_tree(
+        tmp_path, upstream_text=_LOCK_GLOB_UPSTREAM,
+        fork_text=_LOCK_GLOB_FORK, base_text=_LOCK_GLOB_BASE)
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+
+    assert unresolved == []
+    assert fixed == ["pnpm-lock.yaml"]
+    text = (Path(dst) / "pnpm-lock.yaml").read_text()
+    assert "<<<<<<<" not in text and ">>>>>>>" not in text
+    # The produced lock must PARSE: bare pin lines without ": version" once
+    # satisfied string checks while the pnpm-deps derivation died on them.
+    doc = yaml.safe_load(text)
+    assert doc["overrides"]["glob@>=9"] == "14.0.3"
+    assert doc["overrides"]["minimatch@>=7"] == "11.0.4"
+    assert "glob@14.0.3" in doc["packages"]
+    assert "minimatch@11.0.4" in doc["packages"]
+    assert "glob@13.0.7" not in doc["packages"]
+    assert "glob@11.0.0" not in doc["packages"]
+    assert doc["snapshots"]["glob@14.0.3"]["dependencies"]["minimatch"] == "11.0.4"
+    assert doc["snapshots"]["@playwright/test@1.65.0"]["dependencies"]["glob"] == "14.0.3"
+    assert "'@playwright/test@1.65.0':" in text
 
 
 # Built programmatically so a literal conflict marker never appears in this
@@ -12355,6 +12455,47 @@ def _ratchet_site(rel="pkg/mod.py", rule="HX006", line=2):
     return {"path": rel, "rule": rule, "line": line, "blocking": True}
 
 
+def test_the_ratchet_merges_a_new_rule_into_an_existing_waiver(tmp_path, monkeypatch):
+    """A line already waived for one rule may gain a second blocking rule.
+
+    Upstream can reshape a line so the ratchet flags a new rule on a site
+    that already carries a waiver for a different rule. Skipping the line
+    leaves the new rule uncovered and the verification re-run fails
+    ("waived sites did not silence the ratchet"); duplicating the comment
+    would leave only the first comment's rule list readable. The waiver must
+    be merged into the single existing allow comment.
+    """
+    dst, upstream = _ratchet_inherited_line(tmp_path)
+    # Pre-existing waiver for a different rule on the same upstream line.
+    p = Path(dst) / "pkg/mod.py"
+    p.write_text(
+        "line one\n"
+        "        env = os.environ.copy()  # health: allow HX006 -- inherited verbatim from upstream\n"
+        "line three\n"
+    )
+    fork = _ratchet_fork_with_main(tmp_path)
+    calls = []
+
+    def fake_blocking(_dst, _fork, _git):
+        calls.append(1)
+        # First run: ratchet now also flags CC on that already-waived line.
+        # Second run (verification): clean because CC was merged into the waiver.
+        return [] if len(calls) > 1 else [
+            {"path": "pkg/mod.py", "rule": "HX006", "line": 2, "blocking": True},
+            {"path": "pkg/mod.py", "rule": "CC", "line": 2, "blocking": True},
+        ]
+
+    monkeypatch.setattr(updates, "_ratchet_blocking", fake_blocking)
+    assert updates._reconcile_code_health_ratchet(dst, fork, upstream) == ["pkg/mod.py"]
+    assert len(calls) == 2
+    waived = p.read_text().splitlines()[1]
+    assert "health: allow" in waived
+    assert "HX006" in waived
+    assert "CC" in waived
+    assert waived.count("health: allow") == 1
+    assert _RATCHET_WHY in waived
+
+
 def test_health_waiver_groups_one_lines_rules_into_a_single_comment(tmp_path):
     """Two rules blocking on one line share one ``allow`` comment."""
     text = "a\n    time.sleep(0)\nb\n"
@@ -12397,11 +12538,108 @@ def test_health_waiver_on_a_continuation_line_rides_the_line_above(tmp_path):
     assert lines[3].rstrip().endswith("\\"), "the continued line is untouched"
 
 
-def test_health_waiver_leaves_a_line_that_already_carries_one(tmp_path):
-    """Layering a second ``health: allow`` would bury the first rule list."""
+def test_health_waiver_merges_missing_rules_into_existing_comment(tmp_path):
+    """A second ``health: allow`` comment would bury the first rule list; merge instead.
+
+    When a line already carries a waiver for one rule but the ratchet now
+    blocks on an additional rule at the same site, the missing rule must be
+    merged into the single existing comment so the verification re-run sees it.
+    If the existing comment already covers every wanted rule, it is left alone.
+    """
     text = f"a\n    x = 1  # health: allow HX006 -- {_RATCHET_WHY}\nb\n"
+    # missing HX013 -> merge it in, keep one comment
     out = updates._ratchet_insert_waivers(text, "pkg/mod.py", {2: ["HX006", "HX013"]})
-    assert out == text, "the caller's verification re-run settles any gap"
+    assert "HX006" in out and "HX013" in out
+    assert out.count("health: allow") == 1
+    assert _RATCHET_WHY in out
+    # already covers everything -> unchanged
+    out2 = updates._ratchet_insert_waivers(out, "pkg/mod.py", {2: ["HX006", "HX013"]})
+    assert out2 == out
+
+
+def test_health_waiver_in_ts_rides_the_line_above_a_declaration_opening():
+    """A trailing waiver on a TS declaration-opening line is invisible to the ratchet.
+
+    The fork's TS measurer collects allow comments from node trivia
+    (``allowComments`` in ``ts_units.mjs``), so a comment appended to
+    ``const f = async (`` or ``const f = (...) => {`` -- lines no node ends
+    on -- is never read back, and the verification re-run blocks on the
+    same line ("waived sites did not silence the ratchet", run
+    47615645650: CC ``use-gateway-boot.ts:569`` and ``use-keybinds.ts:569``,
+    both declaration-opening lines).  A comment-only line directly above
+    IS collected and is where the fork writes its own TS waivers, so the
+    slash form goes there and the declaration line stays byte-identical.
+    """
+    for opening in (
+        "    const attemptReconnect = async (",
+        "    const onKeyDown = (event: KeyboardEvent) => {",
+    ):
+        text = f"export function useHook() {{\n{opening}\n      return 1\n}}\n"
+        out = updates._ratchet_insert_waivers(text, "pkg/mod.ts", {2: ["CC"]})
+        lines = out.splitlines()
+        assert lines[1] == f"    // health: allow CC -- {_RATCHET_WHY}", opening
+        assert lines[2] == opening, "the declaration line carries no trailing comment"
+        assert len(lines) == len(text.splitlines()) + 1
+
+
+def test_health_waiver_in_ts_merges_into_a_comment_only_waiver_above():
+    """An existing comment-only waiver above a TS finding gains the new rule there."""
+    text = (
+        f"// health: allow HX006 -- {_RATCHET_WHY}\n"
+        "const onKeyDown = (event: KeyboardEvent) => {\n"
+        "  return 1\n"
+        "}\n"
+    )
+    out = updates._ratchet_insert_waivers(text, "pkg/mod.ts", {2: ["CC"]})
+    lines = out.splitlines()
+    assert len(lines) == 4, "merged in place: no line inserted"
+    assert "HX006" in lines[0] and "CC" in lines[0]
+    assert out.count("health: allow") == 1
+    assert "health: allow" not in lines[1]
+
+
+def test_health_waiver_in_ts_never_merges_into_a_trailing_waiver():
+    """Merging into a trailing waiver on a declaration line keeps it invisible.
+
+    The trailing comment may name another rule, but no node ends on a
+    declaration-opening line, so the fork's collector never reaches it;
+    the new rule must land on the readable line above instead.
+    """
+    opening = (
+        "const onKeyDown = (event: KeyboardEvent) => "
+        f"{{  // health: allow HX006 -- {_RATCHET_WHY}"
+    )
+    text = f"{opening}\n  return 1\n}}\n"
+    out = updates._ratchet_insert_waivers(text, "pkg/mod.ts", {1: ["CC"]})
+    lines = out.splitlines()
+    assert lines[0] == f"// health: allow CC -- {_RATCHET_WHY}"
+    assert lines[1] == opening, "the invisible trailing waiver is left untouched"
+    assert "CC" not in lines[1].split("health: allow", 1)[1]
+
+
+def test_the_ratchet_waives_an_inherited_ts_site_above_the_declaration(tmp_path, monkeypatch):
+    """End to end through the reconcile: a TS CC site is waived above its declaration."""
+    dst, upstream = _ratchet_inherited_line(
+        tmp_path,
+        branded_rel="pkg/mod.ts",
+        line="    const onKeyDown = (event: KeyboardEvent) => {",
+    )
+    fork = _ratchet_fork_with_main(tmp_path)
+    calls = []
+
+    def fake_blocking(_dst, _fork, _git):
+        calls.append(1)
+        return [] if len(calls) > 1 else [
+            {"path": "pkg/mod.ts", "rule": "CC", "line": 2, "blocking": True},
+        ]
+
+    monkeypatch.setattr(updates, "_ratchet_blocking", fake_blocking)
+    assert updates._reconcile_code_health_ratchet(dst, fork, upstream) == ["pkg/mod.ts"]
+    assert len(calls) == 2
+    lines = (Path(dst) / "pkg/mod.ts").read_text().splitlines()
+    assert lines[1] == f"    // health: allow CC -- {_RATCHET_WHY}"
+    assert lines[2] == "    const onKeyDown = (event: KeyboardEvent) => {"
+    assert "health: allow" not in lines[2]
 
 
 def test_health_waiver_syntax_fails_closed_without_a_comment_form(tmp_path):
