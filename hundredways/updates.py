@@ -12324,6 +12324,37 @@ def _ratchet_waiver_prefix(rel: str) -> str | None:
     return None
 
 
+def _ratchet_merge_allow_rules(line: str, wanted: list[str]) -> str:
+    """Merge missing rules into an existing ``health: allow`` comment.
+
+    A line can already carry a waiver for a different rule (written by a
+    previous sync or by hand); the ratchet then blocks on a new rule at the
+    same site.  Skipping would leave the new rule uncovered and the
+    verification re-run would fail ("waived sites did not silence the
+    ratchet"); layering a second ``health: allow`` would make the first
+    comment the only one ``apply_allows`` reads.  Merging keeps one comment
+    that names every rule the line is waived for.
+    """
+    m = _HEALTH_ALLOW_MARK.search(line)
+    if not m:
+        return line
+    tail = line[m.end():]
+    sep = " -- "
+    if sep in tail:
+        rules_part, reason_part = tail.split(sep, 1)
+        suffix = sep + reason_part
+    else:
+        rules_part, suffix = tail, ""
+    existing = [r.strip() for r in re.split(r"[\s,]+", rules_part.strip()) if r.strip()]
+    merged = list(existing)
+    for rule in wanted:
+        if rule not in merged:
+            merged.append(rule)
+    if merged == existing:
+        return line
+    return line[:m.end()] + " " + ", ".join(merged) + suffix
+
+
 def _ratchet_insert_waivers(
     text: str, rel: str, lines_wanted: dict[int, list[str]],
 ) -> str:
@@ -12338,10 +12369,11 @@ def _ratchet_insert_waivers(
     comment may not follow one); then the waiver rides the comment-only line
     above, the other position ``_allow_lines`` accepts.  Insertion runs
     bottom-up so an inserted line never shifts a line number still to be
-    answered.  A line that already carries a waiver is left alone -- the
-    caller's verification re-run settles any coverage it lacks, and layering
-    a second ``health: allow`` onto one line would leave the first comment's
-    rule list the only one ``apply_allows`` reads.
+    answered.  A line that already carries a waiver is merged, not skipped
+    and not duplicated: a prior waiver may cover a different rule than the
+    one the ratchet now blocks on, and a second ``health: allow`` comment
+    would leave the first comment's rule list the only one ``apply_allows``
+    reads.
     """
     prefix = _ratchet_waiver_prefix(rel)
     if prefix is None:
@@ -12358,6 +12390,7 @@ def _ratchet_insert_waivers(
                 f"{rel}:{line_no} is outside the file the ratchet measured; "
                 "the tree changed under the ratchet's answer")
         if _HEALTH_ALLOW_MARK.search(out[index]):
+            out[index] = _ratchet_merge_allow_rules(out[index], wanted)
             continue
         rules_txt = ", ".join(wanted)
         comment = f"{prefix} health: allow {rules_txt} -- {HEALTH_WAIVER_REASON}"
@@ -12370,6 +12403,12 @@ def _ratchet_insert_waivers(
     if file_lines and out and not _HEALTH_ALLOW_MARK.search("".join(out[:5])):
         top = 1 if out[0].startswith("#!") else 0
         out.insert(top, f"{prefix} health: allow FILE_LINES -- {HEALTH_WAIVER_REASON}")
+    elif file_lines and out:
+        # merge FILE_LINES into an existing allow comment within the first 5 lines
+        for i in range(min(5, len(out))):
+            if _HEALTH_ALLOW_MARK.search(out[i]):
+                out[i] = _ratchet_merge_allow_rules(out[i], ["FILE_LINES"])
+                break
     text = "\n".join(out)
     if text.endswith("\n") or not text:
         return text

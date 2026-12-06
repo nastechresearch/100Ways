@@ -12355,6 +12355,47 @@ def _ratchet_site(rel="pkg/mod.py", rule="HX006", line=2):
     return {"path": rel, "rule": rule, "line": line, "blocking": True}
 
 
+def test_the_ratchet_merges_a_new_rule_into_an_existing_waiver(tmp_path, monkeypatch):
+    """A line already waived for one rule may gain a second blocking rule.
+
+    Upstream can reshape a line so the ratchet flags a new rule on a site
+    that already carries a waiver for a different rule. Skipping the line
+    leaves the new rule uncovered and the verification re-run fails
+    ("waived sites did not silence the ratchet"); duplicating the comment
+    would leave only the first comment's rule list readable. The waiver must
+    be merged into the single existing allow comment.
+    """
+    dst, upstream = _ratchet_inherited_line(tmp_path)
+    # Pre-existing waiver for a different rule on the same upstream line.
+    p = Path(dst) / "pkg/mod.py"
+    p.write_text(
+        "line one\n"
+        "        env = os.environ.copy()  # health: allow HX006 -- inherited verbatim from upstream\n"
+        "line three\n"
+    )
+    fork = _ratchet_fork_with_main(tmp_path)
+    calls = []
+
+    def fake_blocking(_dst, _fork, _git):
+        calls.append(1)
+        # First run: ratchet now also flags CC on that already-waived line.
+        # Second run (verification): clean because CC was merged into the waiver.
+        return [] if len(calls) > 1 else [
+            {"path": "pkg/mod.py", "rule": "HX006", "line": 2, "blocking": True},
+            {"path": "pkg/mod.py", "rule": "CC", "line": 2, "blocking": True},
+        ]
+
+    monkeypatch.setattr(updates, "_ratchet_blocking", fake_blocking)
+    assert updates._reconcile_code_health_ratchet(dst, fork, upstream) == ["pkg/mod.py"]
+    assert len(calls) == 2
+    waived = p.read_text().splitlines()[1]
+    assert "health: allow" in waived
+    assert "HX006" in waived
+    assert "CC" in waived
+    assert waived.count("health: allow") == 1
+    assert _RATCHET_WHY in waived
+
+
 def test_health_waiver_groups_one_lines_rules_into_a_single_comment(tmp_path):
     """Two rules blocking on one line share one ``allow`` comment."""
     text = "a\n    time.sleep(0)\nb\n"
@@ -12397,11 +12438,23 @@ def test_health_waiver_on_a_continuation_line_rides_the_line_above(tmp_path):
     assert lines[3].rstrip().endswith("\\"), "the continued line is untouched"
 
 
-def test_health_waiver_leaves_a_line_that_already_carries_one(tmp_path):
-    """Layering a second ``health: allow`` would bury the first rule list."""
+def test_health_waiver_merges_missing_rules_into_existing_comment(tmp_path):
+    """A second ``health: allow`` comment would bury the first rule list; merge instead.
+
+    When a line already carries a waiver for one rule but the ratchet now
+    blocks on an additional rule at the same site, the missing rule must be
+    merged into the single existing comment so the verification re-run sees it.
+    If the existing comment already covers every wanted rule, it is left alone.
+    """
     text = f"a\n    x = 1  # health: allow HX006 -- {_RATCHET_WHY}\nb\n"
+    # missing HX013 -> merge it in, keep one comment
     out = updates._ratchet_insert_waivers(text, "pkg/mod.py", {2: ["HX006", "HX013"]})
-    assert out == text, "the caller's verification re-run settles any gap"
+    assert "HX006" in out and "HX013" in out
+    assert out.count("health: allow") == 1
+    assert _RATCHET_WHY in out
+    # already covers everything -> unchanged
+    out2 = updates._ratchet_insert_waivers(out, "pkg/mod.py", {2: ["HX006", "HX013"]})
+    assert out2 == out
 
 
 def test_health_waiver_syntax_fails_closed_without_a_comment_form(tmp_path):
