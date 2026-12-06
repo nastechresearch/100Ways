@@ -12163,6 +12163,326 @@ def _resolve_hunks_taking_ours_keep_manifest_deps(
     return "".join(out), False
 
 
+def _manifest_declared_keys(dst: str, importer: str) -> set[str] | None:
+    """Every dependency name the candidate manifest for ``importer`` declares."""
+    rel = "package.json" if importer == "." else os.path.join(importer, "package.json")
+    try:
+        with open(os.path.join(dst, rel), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    declared: set[str] = set()
+    for group in ("dependencies", "devDependencies", "optionalDependencies"):
+        declared.update((data.get(group) or {}).keys())
+    return declared
+
+
+def _manifest_specifiers(dst: str, importer: str) -> dict[str, str] | None:
+    """The candidate manifest's declared specifier per dependency name."""
+    rel = "package.json" if importer == "." else os.path.join(importer, "package.json")
+    try:
+        with open(os.path.join(dst, rel), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    specifiers: dict[str, str] = {}
+    for group in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        for key, value in (data.get(group) or {}).items():
+            specifiers[str(key)] = str(value)
+    return specifiers
+
+
+def _lockfile_top_level_spans(lines: list[str]) -> dict[str, tuple[int, int]]:
+    """Line spans of the lockfile's top-level sections, keyed by section name."""
+    spans: dict[str, tuple[int, int]] = {}
+    starts = [
+        (index, line.rstrip("\n")[:-1])
+        for index, line in enumerate(lines)
+        if re.match(r"^[^\s:][^:]*:\s*$", line.rstrip("\n"))
+    ]
+    for position, (start, name) in enumerate(starts):
+        end = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
+        spans[name] = (start, end)
+    return spans
+
+
+def _parse_lockfile_importer_segment(
+    segment: list[str],
+) -> list[list] | None:
+    """Parse one importer segment into ``[group, [(key, block)], ...]`` groups.
+
+    Returns ``None`` on any line shape the parser does not recognize, so the
+    caller fails closed instead of rewriting a lock it only partly read."""
+    groups: list[list] = []
+    current: list | None = None
+    entry_block: list[str] | None = None
+    entry_key_re = re.compile(r"^      ('(?:[^']|'')*'|[^:\s][^:]*):\s*$")
+    for line in segment[1:]:
+        stripped = line.rstrip("\n")
+        if not stripped.strip():
+            if entry_block is not None:
+                entry_block.append(line)
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        key_match = entry_key_re.match(stripped) if indent == 6 else None
+        if key_match is not None:
+            if current is None:
+                return None
+            key = key_match.group(1)
+            if key.startswith("'"):
+                key = key[1:-1].replace("''", "'")
+            entry_block = [line]
+            current[1].append((key, entry_block))
+            continue
+        if indent == 4 and stripped.endswith(":"):
+            current = [stripped.strip()[:-1], []]
+            groups.append(current)
+            entry_block = None
+            continue
+        if indent > 6 and entry_block is not None:
+            entry_block.append(line)
+            continue
+        return None
+    return groups
+
+
+def _lockfile_section_blocks(
+    lines: list[str], span: tuple[int, int],
+) -> dict[str, list[str]]:
+    """The ``name@version`` blocks of a packages/snapshots-style section."""
+    blocks: dict[str, list[str]] = {}
+    start, end = span
+    current_key: str | None = None
+    key_re = re.compile(r"^  ('(?:[^']|'')*'|[^:\s][^:]*):")
+    for line in lines[start + 1:end]:
+        stripped = line.rstrip("\n")
+        # Entries may carry an inline value (``semver@7.7.4: {}``), so the
+        # key ends at the first colon, not at end of line.
+        key_match = key_re.match(stripped) if stripped.strip() else None
+        if key_match is not None:
+            key = key_match.group(1)
+            if key.startswith("'"):
+                key = key[1:-1].replace("''", "'")
+            current_key = key
+            blocks[current_key] = [line]
+        elif current_key is not None:
+            blocks[current_key].append(line)
+    return blocks
+
+
+def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> str | None:
+    """Make a cleanly merged lock's importers match the candidate manifests.
+
+    A three-way merge can be conflict-free yet incoherent: when the baseline
+    already carries upstream's new root dependencies, the fork side -- which
+    never adopted that migration -- registers as the only side that changed
+    the root importer, so the merged lock keeps fork root records (say the
+    retired eslint set) under a manifest that declares upstream's (the new
+    oxlint set), and its package records vanish with them.  ``pnpm install
+    --frozen-lockfile`` then refuses the lock outright.  Rebuild every
+    importer from the candidate manifests: entries the manifest does not
+    declare are dropped, declared entries the merge lost are restored from
+    the branded side, and package/snapshot records those entries reference
+    are restored the same way.  Every other section (the fork's override
+    pins included) is left byte-for-byte.  ``None`` means the lock could not
+    be judged (missing manifest, unrecognized shape, or a declared entry
+    neither side carries) and the caller must fail closed.
+    """
+    merged_lines = merged.splitlines(keepends=True)
+    ours_lines = ours.splitlines(keepends=True)
+    merged_spans = _lockfile_top_level_spans(merged_lines)
+    ours_spans = _lockfile_top_level_spans(ours_lines)
+    if "importers" not in merged_spans:
+        return None
+
+    def importer_segments(lines: list[str], span: tuple[int, int]) -> list[tuple[str, list[str]]]:
+        start, end = span
+        segments: list[tuple[str, list[str]]] = []
+        current: list[str] | None = None
+        for line in lines[start + 1:end]:
+            header = re.match(r"^  ([^\s:][^:]*):\s*$", line.rstrip("\n"))
+            if header is not None:
+                current = [line]
+                name = header.group(1)
+                if name.startswith("'") and name.endswith("'"):
+                    name = name[1:-1].replace("''", "'")
+                segments.append((name, current))
+            elif current is not None:
+                current.append(line)
+        return [(name, segment) for name, segment in segments]
+
+    ours_groups: dict[str, dict[str, tuple[str, list[str]]]] = {}
+    if "importers" in ours_spans:
+        for name, segment in importer_segments(ours_lines, ours_spans["importers"]):
+            parsed = _parse_lockfile_importer_segment(segment)
+            if parsed is None:
+                return None
+            ours_groups[name] = {
+                key: (group, block) for group, entries in parsed for key, block in entries
+            }
+
+    referenced: list[tuple[str, str]] = []
+    rebuilt: list[str] = ["importers:\n"]
+    for name, segment in importer_segments(merged_lines, merged_spans["importers"]):
+        declared = _manifest_declared_keys(dst, name)
+        specifiers = _manifest_specifiers(dst, name)
+        if declared is None or specifiers is None:
+            return None
+        parsed = _parse_lockfile_importer_segment(segment)
+        if parsed is None:
+            return None
+        available = ours_groups.get(name, {})
+        present: set[str] = set()
+        new_groups: list[list] = []
+        for group, entries in parsed:
+            kept: list[tuple[str, list[str]]] = []
+            for key, block in entries:
+                present.add(key)
+                # Peer dependencies auto-installed by pnpm also record in
+                # the importer, so they count for keeping an entry (and for
+                # specifier comparison) even though a missing peer entry is
+                # never restored: declared above remains the restore set.
+                if key not in declared and key not in specifiers:
+                    continue
+                # A fork entry can carry a specifier the candidate manifest
+                # no longer declares (upstream bumped it after the fork's
+                # lock snapshot): a frozen install refuses the mismatch
+                # even though the name is declared.  Take the branded
+                # entry for that name instead; absent there, fail closed.
+                block_text = "".join(block)
+                spec_match = re.search(r"^\s+specifier:\s*(.*?)\s*$", block_text, re.M)
+                entry_specifier = spec_match.group(1) if spec_match else None
+                if entry_specifier is not None:
+                    if len(entry_specifier) >= 2 and entry_specifier[0] == entry_specifier[-1] and entry_specifier[0] in "'\"":
+                        entry_specifier = entry_specifier[1:-1]
+                    if entry_specifier != specifiers.get(key):
+                        found = available.get(key)
+                        if found is None:
+                            return None
+                        block = found[1]
+                kept.append((key, block))
+                referenced.append((key, block))
+            new_groups.append([group, kept])
+        for key in sorted(declared - present):
+            found = available.get(key)
+            if found is None:
+                return None
+            group, block = found
+            for existing in new_groups:
+                if existing[0] == group:
+                    existing[1].append((key, block))
+                    break
+            else:
+                new_groups.append([group, [(key, block)]])
+            referenced.append((key, block))
+        rebuilt.append(segment[0])
+        for group, entries in new_groups:
+            if not entries:
+                continue
+            rebuilt.append(f"    {group}:\n")
+            for _key, block in entries:
+                rebuilt.extend(block)
+
+    start, end = merged_spans["importers"]
+    lines = merged_lines[:start] + rebuilt + merged_lines[end:]
+
+    # Package and snapshot records: union the merged section with the
+    # branded one, branded records winning on duplicate keys.  The merge
+    # can drop records the restored importer entries (transitively)
+    # reference -- a fork-side lock written before a dependency bump lacks
+    # the new version's records entirely -- and a frozen install refuses
+    # the lock when a referenced record is missing.  Records only the
+    # merged side carries (the fork's pinned packages) survive untouched;
+    # records nothing references are inert.
+    for section in ("packages", "snapshots"):
+        spans = _lockfile_top_level_spans(lines)
+        if section not in spans or section not in ours_spans:
+            continue
+        merged_blocks = _lockfile_section_blocks(lines, spans[section])
+        ours_blocks = _lockfile_section_blocks(ours_lines, ours_spans[section])
+        unioned: list[str] = []
+        seen: set[str] = set()
+        for key, block in merged_blocks.items():
+            seen.add(key)
+            unioned.extend(ours_blocks.get(key, block))
+        for key, block in ours_blocks.items():
+            if key not in seen:
+                unioned.extend(block)
+        section_start, section_end = spans[section]
+        header = lines[section_start]
+        lead_blank = ["\n"] if lines[section_start + 1:section_end] and not lines[section_start + 1].strip() else []
+        lines = lines[:section_start] + [header, *lead_blank, *unioned] + lines[section_end:]
+
+    # The top-level overrides records are declarations too: pnpm compares
+    # them against pnpm-workspace.yaml, so a clean merge that kept fork
+    # override values (or dropped the fork pins) fails the frozen install
+    # even with coherent importers.  Rebuild the section from the candidate
+    # workspace file, templating each key's lockfile rendering from the
+    # branded side and rendering fork-pin keys in lockfile style.
+    workspace_path = os.path.join(dst, "pnpm-workspace.yaml")
+    declared_overrides: list[tuple[str, str, str]] | None = None
+    if os.path.isfile(workspace_path):
+        try:
+            with open(workspace_path, encoding="utf-8") as fh:
+                workspace_lines = fh.read().splitlines(keepends=True)
+        except OSError:
+            return None
+        workspace_spans = _lockfile_top_level_spans(workspace_lines)
+        declared_overrides = []
+        if "overrides" in workspace_spans:
+            w_start, w_end = workspace_spans["overrides"]
+            for line in workspace_lines[w_start + 1:w_end]:
+                entry = re.match(r"^  ('(?:[^']|'')*'|[^:\s][^:]*):\s*(\S.*?)\s*$", line.rstrip("\n"))
+                if entry is None:
+                    if line.strip():
+                        return None
+                    continue
+                key = entry.group(1)
+                if key.startswith("'"):
+                    key = key[1:-1].replace("''", "'")
+                declared_overrides.append((key, entry.group(2), line))
+    else:
+        try:
+            with open(os.path.join(dst, "package.json"), encoding="utf-8") as fh:
+                root_manifest = json.load(fh)
+        except (OSError, ValueError):
+            root_manifest = {}
+        manifest_overrides = (root_manifest.get("pnpm") or {}).get("overrides")
+        if isinstance(manifest_overrides, dict):
+            declared_overrides = [
+                (str(key), str(value), f"  {key}: {value}\n")
+                for key, value in manifest_overrides.items()
+            ]
+    if declared_overrides is None:
+        return "".join(lines)
+    spans = _lockfile_top_level_spans(lines)
+    ours_overrides: dict[str, str] = {}
+    if "overrides" in ours_spans:
+        o_start, o_end = ours_spans["overrides"]
+        for line in ours_lines[o_start + 1:o_end]:
+            entry = re.match(r"^  ('(?:[^']|'')*'|[^:\s][^:]*):", line.rstrip("\n"))
+            if entry is not None:
+                key = entry.group(1)
+                if key.startswith("'"):
+                    key = key[1:-1].replace("''", "'")
+                ours_overrides[key] = line.rstrip("\n")
+    rendered: list[str] = []
+    for key, value, workspace_line in declared_overrides:
+        template = ours_overrides.get(key)
+        if template is not None:
+            rendered.append(template[:template.rindex(":") + 1] + f" {value}\n")
+        elif f"{key}: {value}" in ("glob@>=9: 14.0.3", "minimatch@>=7: 11.0.4"):
+            rendered.append(f"  {key}: {value}\n")
+        else:
+            rendered.append(workspace_line if workspace_line.endswith("\n") else workspace_line + "\n")
+    if "overrides" in spans:
+        o_start, o_end = spans["overrides"]
+        lines = lines[:o_start] + (["overrides:\n", *rendered] if rendered else []) + lines[o_end:]
+    elif rendered:
+        lines = ["overrides:\n", *rendered, "\n", *lines]
+    return "".join(lines)
+
+
 def _resolve_pnpm_lock_divergence(
     dst: str, ours: str, theirs: str, ancestor: str,
     rules: BrandingRules,
@@ -12183,7 +12503,10 @@ def _resolve_pnpm_lock_divergence(
     both sides are brand fixed points, the fork's pins are intact in the result,
     and the result carries exactly the Playwright version the candidate's
     manifests ask for.  Any drift returns ``None`` so the ordinary fail-closed
-    replay decides.
+    replay decides.  A conflict-free merge takes the same manifest sync: when
+    the baseline already carries a migration the fork never adopted, the fork
+    side alone "changes" those regions and a clean merge would keep fork
+    records the candidate's manifests no longer declare.
     """
     fork_pins = ("glob@>=9: 14.0.3", "minimatch@>=7: 11.0.4")
     if not all(pin in theirs for pin in fork_pins):
@@ -12202,7 +12525,23 @@ def _resolve_pnpm_lock_divergence(
         return None
     merged, conflict = _merge_fork_edits(ancestor, ours, theirs)
     if not conflict:
-        return merged
+        # A conflict-free merge can still be manifest-incoherent: the fork
+        # side registers as the only editor of a region upstream already
+        # migrated at the baseline (root tooling deps are the live case), so
+        # the merge takes fork records the candidate's manifests no longer
+        # declare and drops the package records they replaced.
+        # _sync_lockfile_importers_to_manifests re-derives every importer
+        # from the candidate manifests, restoring lost branded entries and
+        # their package records; anything it cannot judge fails closed here
+        # instead of publishing a lock no frozen install will accept.
+        synced = _sync_lockfile_importers_to_manifests(dst, merged, ours)
+        if synced is None:
+            return None
+        if not all(pin in synced for pin in fork_pins):
+            return None
+        if rules.transform_text(synced) != synced:
+            return None
+        return synced
 
     versions: set[str] = set()
     for rel in ("apps/desktop/package.json", "tests-js/package.json"):

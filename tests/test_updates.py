@@ -171,6 +171,8 @@ from hundredways.updates import (
     _resolve_owned_plane_whole_file,
     ForkDivergenceMergeError,
     _merge_fork_edits,
+    _resolve_pnpm_lock_divergence,
+    _sync_lockfile_importers_to_manifests,
     _resolve_import_conflict_hunks,
     _resolve_collision_taking_branded_test,
     _resolve_hunks_taking_ours_keep_manifest_deps,
@@ -10545,6 +10547,143 @@ def test_pnpm_lock_conflict_takes_the_candidate_manifests_side(tmp_path):
     assert "minimatch@>=7: 11.0.4" in text
     assert "      '@nastech/shared':" in text
     assert "<<<<<<<" not in text
+
+
+# A clean three-way merge can still be manifest-incoherent: the baseline lock
+# already carries upstream's root tooling migration (oxlint), the fork lock
+# never adopted it (eslint root), and upstream's only later change is in a
+# different importer.  The fork side alone "changes" the root importer and
+# the package records, so the merge takes fork records under a manifest that
+# declares upstream's set -- and a frozen install refuses the result.
+_LOCK_ROOT_BASE = """lockfileVersion: '9.0'
+
+overrides:
+  lodash: 4.17.21
+  dompurify: 3.5.0
+
+importers:
+  .:
+    devDependencies:
+      oxlint:
+        specifier: 1.94.0
+        version: 1.94.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+  apps/desktop:
+    dependencies:
+      '@playwright/test':
+        specifier: 1.65.0
+        version: 1.65.0
+
+packages:
+  oxlint@1.94.0:
+    resolution: {integrity: sha512-oxlint}
+
+  typescript@5.9.3:
+    resolution: {integrity: sha512-ts}
+
+  filler-one:
+    resolution: {integrity: sha512-fill1}
+
+  filler-two:
+    resolution: {integrity: sha512-fill2}
+
+  '@playwright/test@1.65.0':
+    resolution: {integrity: sha512-pw-old}
+
+snapshots:
+  oxlint@1.94.0:
+
+  typescript@5.9.3:
+
+  '@playwright/test@1.65.0':
+"""
+
+_LOCK_ROOT_UPSTREAM = _LOCK_ROOT_BASE
+
+_LOCK_ROOT_FORK = _LOCK_ROOT_BASE.replace(
+    "  lodash: 4.17.21",
+    "  glob@>=9: 14.0.3\n  minimatch@>=7: 11.0.4\n  lodash: 4.17.21",
+).replace(
+    "  dompurify: 3.5.0",
+    "  dompurify: 3.4.17",
+).replace(
+    "      oxlint:\n        specifier: 1.94.0\n        version: 1.94.0\n"
+    "      typescript:\n        specifier: 5.9.3\n        version: 5.9.3",
+    "      eslint:\n        specifier: 9.0.0\n        version: 9.0.0\n"
+    "      globals:\n        specifier: 15.0.0\n        version: 15.0.0",
+).replace(
+    "  oxlint@1.94.0:\n    resolution: {integrity: sha512-oxlint}\n\n"
+    "  typescript@5.9.3:\n    resolution: {integrity: sha512-ts}\n",
+    "  eslint@9.0.0:\n    resolution: {integrity: sha512-eslint}\n\n"
+    "  glob@14.0.3:\n    resolution: {integrity: sha512-glob}\n\n"
+    "  minimatch@11.0.4:\n    resolution: {integrity: sha512-minimatch}\n",
+).replace(
+    "  oxlint@1.94.0:\n\n  typescript@5.9.3:\n",
+    "  eslint@9.0.0:\n\n  glob@14.0.3:\n\n  minimatch@11.0.4:\n",
+).replace(
+    "        specifier: 1.65.0\n        version: 1.65.0",
+    "        specifier: 1.64.0\n        version: 1.64.0",
+).replace(
+    "  '@playwright/test@1.65.0':\n    resolution: {integrity: sha512-pw-old}",
+    "  '@playwright/test@1.64.0':\n    resolution: {integrity: sha512-pw-fork}",
+)
+
+
+def test_pnpm_lock_clean_merge_is_synced_to_the_manifests(tmp_path):
+    """Clean is not coherent: fork root records must yield to the manifests."""
+    import yaml
+
+    rules = BrandingRules()
+    for text in (_LOCK_ROOT_BASE, _LOCK_ROOT_UPSTREAM, _LOCK_ROOT_FORK):
+        assert rules.transform_text(text) == text
+
+    root = tmp_path / "package.json"
+    root.write_text(json.dumps({
+        "devDependencies": {"oxlint": "1.94.0", "typescript": "5.9.3"},
+    }))
+    desktop = tmp_path / "apps" / "desktop" / "package.json"
+    desktop.parent.mkdir(parents=True)
+    desktop.write_text(json.dumps({
+        "dependencies": {"@playwright/test": "1.65.0"},
+    }))
+    (tmp_path / "pnpm-workspace.yaml").write_text(
+        "overrides:\n"
+        "  lodash: 4.17.21\n"
+        "  dompurify: 3.5.0\n"
+        "  'glob@>=9': 14.0.3\n"
+        "  'minimatch@>=7': 11.0.4\n",
+        encoding="utf-8",
+    )
+
+    # The premise, checked directly: the clean merge keeps the fork root.
+    merged, conflict = _merge_fork_edits(
+        _LOCK_ROOT_BASE, _LOCK_ROOT_UPSTREAM, _LOCK_ROOT_FORK)
+    assert not conflict
+    assert "      eslint:" in merged
+
+    resolved = _resolve_pnpm_lock_divergence(
+        str(tmp_path), _LOCK_ROOT_UPSTREAM, _LOCK_ROOT_FORK,
+        _LOCK_ROOT_BASE, rules)
+    assert resolved is not None
+    assert "      eslint:" not in resolved
+    assert "      oxlint:\n        specifier: 1.94.0" in resolved
+    assert "      typescript:\n        specifier: 5.9.3" in resolved
+    assert "  oxlint@1.94.0:" in resolved
+    assert "  typescript@5.9.3:" in resolved
+    assert "specifier: 1.65.0" in resolved
+    assert "specifier: 1.64.0" not in resolved
+    assert "'@playwright/test@1.65.0':" in resolved
+    assert "glob@>=9: 14.0.3" in resolved
+    assert "minimatch@11.0.4:" in resolved
+    assert "  dompurify: 3.5.0" in resolved
+    assert "dompurify: 3.4.17" not in resolved
+    assert "<<<<<<<" not in resolved
+    yaml.safe_load(resolved)
+    # The sync is a fixed point on its own output.
+    assert _sync_lockfile_importers_to_manifests(
+        str(tmp_path), resolved, _LOCK_ROOT_UPSTREAM) == resolved
 
 
 # The fork's glob override in a genuine three-way collision: baseline resolved
