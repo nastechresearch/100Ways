@@ -27,7 +27,6 @@ import difflib
 import hashlib
 import hmac
 import json
-import yaml
 import os
 import re
 import shutil
