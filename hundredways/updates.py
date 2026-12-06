@@ -12374,6 +12374,26 @@ def _ratchet_insert_waivers(
     one the ratchet now blocks on, and a second ``health: allow`` comment
     would leave the first comment's rule list the only one ``apply_allows``
     reads.
+
+    Slash-prefix (TypeScript/JavaScript) files are the exception to the
+    trailing form, and the reader is why: the fork's TS measurer collects
+    allow comments from node trivia (``allowComments`` in ``ts_units.mjs``:
+    leading ranges of each node, trailing ranges of each node end), so a
+    comment appended to a declaration-opening line -- ``const f = async (``
+    or ``const f = (...) => {`` -- is seen by nobody.  No node ends between
+    that line's last token and the end of the line, and the comment is not
+    leading trivia of any node the collector reaches, so ``apply_allows``
+    never silences the finding and the verification re-run blocks on the
+    same line again ("waived sites did not silence the ratchet").  A
+    comment-only line directly above the finding IS collected (leading
+    trivia of the declaration) and is the other position ``_allow_lines``
+    accepts -- where the fork writes its own TS waivers.  Slash files
+    therefore always take the line above, merging into a comment-only
+    waiver already sitting there when one is, and never into a trailing
+    comment on the finding line itself, whose visibility the writer
+    cannot establish without re-implementing the measurer.  Hash-prefix
+    files keep the trailing form: the fork's Python reader tokenizes every
+    comment on the line, declaration lines included.
     """
     prefix = _ratchet_waiver_prefix(rel)
     if prefix is None:
@@ -12389,6 +12409,18 @@ def _ratchet_insert_waivers(
             raise CodeHealthRatchetError(
                 f"{rel}:{line_no} is outside the file the ratchet measured; "
                 "the tree changed under the ratchet's answer")
+        if prefix == "//" and wanted != ["FILE_LINES"]:
+            above = index - 1
+            if (above >= 0 and out[above].lstrip().startswith("//")
+                    and _HEALTH_ALLOW_MARK.search(out[above])):
+                out[above] = _ratchet_merge_allow_rules(out[above], wanted)
+                continue
+            indent = out[index][:len(out[index]) - len(out[index].lstrip())]
+            rules_txt = ", ".join(wanted)
+            out.insert(
+                index,
+                f"{indent}{prefix} health: allow {rules_txt} -- {HEALTH_WAIVER_REASON}")
+            continue
         if _HEALTH_ALLOW_MARK.search(out[index]):
             out[index] = _ratchet_merge_allow_rules(out[index], wanted)
             continue

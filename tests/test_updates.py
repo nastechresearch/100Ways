@@ -12457,6 +12457,91 @@ def test_health_waiver_merges_missing_rules_into_existing_comment(tmp_path):
     assert out2 == out
 
 
+def test_health_waiver_in_ts_rides_the_line_above_a_declaration_opening():
+    """A trailing waiver on a TS declaration-opening line is invisible to the ratchet.
+
+    The fork's TS measurer collects allow comments from node trivia
+    (``allowComments`` in ``ts_units.mjs``), so a comment appended to
+    ``const f = async (`` or ``const f = (...) => {`` -- lines no node ends
+    on -- is never read back, and the verification re-run blocks on the
+    same line ("waived sites did not silence the ratchet", run
+    47615645650: CC ``use-gateway-boot.ts:569`` and ``use-keybinds.ts:569``,
+    both declaration-opening lines).  A comment-only line directly above
+    IS collected and is where the fork writes its own TS waivers, so the
+    slash form goes there and the declaration line stays byte-identical.
+    """
+    for opening in (
+        "    const attemptReconnect = async (",
+        "    const onKeyDown = (event: KeyboardEvent) => {",
+    ):
+        text = f"export function useHook() {{\n{opening}\n      return 1\n}}\n"
+        out = updates._ratchet_insert_waivers(text, "pkg/mod.ts", {2: ["CC"]})
+        lines = out.splitlines()
+        assert lines[1] == f"    // health: allow CC -- {_RATCHET_WHY}", opening
+        assert lines[2] == opening, "the declaration line carries no trailing comment"
+        assert len(lines) == len(text.splitlines()) + 1
+
+
+def test_health_waiver_in_ts_merges_into_a_comment_only_waiver_above():
+    """An existing comment-only waiver above a TS finding gains the new rule there."""
+    text = (
+        f"// health: allow HX006 -- {_RATCHET_WHY}\n"
+        "const onKeyDown = (event: KeyboardEvent) => {\n"
+        "  return 1\n"
+        "}\n"
+    )
+    out = updates._ratchet_insert_waivers(text, "pkg/mod.ts", {2: ["CC"]})
+    lines = out.splitlines()
+    assert len(lines) == 4, "merged in place: no line inserted"
+    assert "HX006" in lines[0] and "CC" in lines[0]
+    assert out.count("health: allow") == 1
+    assert "health: allow" not in lines[1]
+
+
+def test_health_waiver_in_ts_never_merges_into_a_trailing_waiver():
+    """Merging into a trailing waiver on a declaration line keeps it invisible.
+
+    The trailing comment may name another rule, but no node ends on a
+    declaration-opening line, so the fork's collector never reaches it;
+    the new rule must land on the readable line above instead.
+    """
+    opening = (
+        "const onKeyDown = (event: KeyboardEvent) => "
+        f"{{  // health: allow HX006 -- {_RATCHET_WHY}"
+    )
+    text = f"{opening}\n  return 1\n}}\n"
+    out = updates._ratchet_insert_waivers(text, "pkg/mod.ts", {1: ["CC"]})
+    lines = out.splitlines()
+    assert lines[0] == f"// health: allow CC -- {_RATCHET_WHY}"
+    assert lines[1] == opening, "the invisible trailing waiver is left untouched"
+    assert "CC" not in lines[1].split("health: allow", 1)[1]
+
+
+def test_the_ratchet_waives_an_inherited_ts_site_above_the_declaration(tmp_path, monkeypatch):
+    """End to end through the reconcile: a TS CC site is waived above its declaration."""
+    dst, upstream = _ratchet_inherited_line(
+        tmp_path,
+        branded_rel="pkg/mod.ts",
+        line="    const onKeyDown = (event: KeyboardEvent) => {",
+    )
+    fork = _ratchet_fork_with_main(tmp_path)
+    calls = []
+
+    def fake_blocking(_dst, _fork, _git):
+        calls.append(1)
+        return [] if len(calls) > 1 else [
+            {"path": "pkg/mod.ts", "rule": "CC", "line": 2, "blocking": True},
+        ]
+
+    monkeypatch.setattr(updates, "_ratchet_blocking", fake_blocking)
+    assert updates._reconcile_code_health_ratchet(dst, fork, upstream) == ["pkg/mod.ts"]
+    assert len(calls) == 2
+    lines = (Path(dst) / "pkg/mod.ts").read_text().splitlines()
+    assert lines[1] == f"    // health: allow CC -- {_RATCHET_WHY}"
+    assert lines[2] == "    const onKeyDown = (event: KeyboardEvent) => {"
+    assert "health: allow" not in lines[2]
+
+
 def test_health_waiver_syntax_fails_closed_without_a_comment_form(tmp_path):
     text = "a\nb\n"
     with pytest.raises(updates.CodeHealthRatchetError) as exc:
