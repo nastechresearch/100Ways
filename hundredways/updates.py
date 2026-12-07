@@ -7242,6 +7242,79 @@ def _reconcile_handoff_admission_origin_final(dst: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # The channel store seam (fork PRs #206 and #208)
 # ---------------------------------------------------------------------------
+_R2_FORK_HELPERS = 'class OutsideArchive(ValueError):\n    """A URL that does not live in the archive it claims to, so it binds nothing."""\n\n\ndef public_artifact_path(base: str, archive: str, url: str) -> str:\n    """The artifact path one download URL names inside one staged archive.\n\n    A candidate manifest binds every package to bytes by URL, so that binding is only\n    a provenance claim while the archive it names can be re-derived from it -- and\n    re-derived by the store that staged the bytes, because a bucket serves the key\n    path itself while a release serves an encoded asset name. A URL from another\n    archive, another origin or another encoding layer is refused here, before anything\n    is downloaded from it.\n    """\n    from urllib.parse import unquote\n\n    leaf = "placeholder"\n    head = public_artifact_url(base, staging_key_for(archive, leaf))[:-len(leaf)]\n    if not url.startswith(head) or url == head:\n        raise OutsideArchive("Artifact URL is outside its immutable tag archive")\n    return _peeled_artifact_path(unquote(url[len(head):]))\n\n\ndef _peeled_artifact_path(value: str) -> str:\n    """One encoding layer peeled off a staged key\'s tail, then validated as a path.\n\n    Kept separate from `relative_artifact_path` so a URL that arrives with the wrong\n    number of encoding layers stays the distinct diagnosis release validators have\n    always reported, rather than a generic path rejection.\n    """\n    try:\n        return relative_artifact_path(value)\n    except ValueError:\n        raise ValueError("Invalid artifact path encoding") from None\n'
+
+_R2_FORK_DELTA_EDITS = (
+    (
+        "        conn.request('GET', parsed.path)\n",
+        "        # A '+' in a canary tag is raw in the key path: %2B would name a different object.\n"
+        "        conn.request('GET', parsed.path.replace('%2B', '+').replace('%2b', '+'))\n",
+    ),
+    (
+        "    _download_url(public_artifact_url(base, key), file, headers,\n",
+        "    public_artifact_url(base, key)  # validate the base and key once\n"
+        "    # A '+' in a canary tag is raw in the key path: %2B would name a different object.\n"
+        "    _download_url(public_url_for(base, relative_artifact_path(key), safe='/+'), file, headers,\n",
+    ),
+    (
+        "def public_url_for(base_url: str, key: str) -> str:\n",
+        "def public_url_for(base_url: str, key: str, *, safe: str = '/') -> str:\n",
+    ),
+    (
+        """    return f"{base_url.rstrip('/')}/{quote(key, safe='/')}"\n""",
+        """    return f"{base_url.rstrip('/')}/{quote(key, safe=safe)}"\n""",
+    ),
+    (
+        'DEFAULT_PUBLIC_URL = "https://nastech-assets.nastechresearch.com"',
+        'DEFAULT_PUBLIC_URL = "https://nastech-assets.nastechresearch.workers.dev"',
+    ),
+    (
+        "        root = ET.fromstring(text)  # noqa: S314 -- release tooling runs on CI's stdlib-only Python; parses our own R2 bucket's API response\n",
+        "        root = ET.fromstring(text)\n",
+    ),
+)
+
+
+def _reconcile_r2_fork_deltas(dst: str) -> list[str]:
+    """Re-apply the fork's r2 deltas after the replay took the branded file.
+
+    The replay resolves ``scripts/releases/r2.py`` branded (see
+    :data:`_UPSTREAM_AUTHORITATIVE_RELEASE_PLANE`): upstream's download
+    cancellation plane is the correctness fix, and the fork adopted that
+    file wholesale on its side too.  What upstream does not carry is the
+    fork transport's own layer -- raw ``+`` canary-tag paths on public
+    reads, the ``safe='+'`` download URL, the workers.dev production
+    origin, the lint-clean ``ET.fromstring``, and the
+    ``OutsideArchive``/``public_artifact_path`` helpers the preserved
+    ``gh_transport`` and the candidate validator call.  Each edit is
+    anchored on the branded text it augments and fails closed when
+    neither form ships, like every other post-replay normalization.
+    """
+    rel = "scripts/releases/r2.py"
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    updated = text
+    for old, new in _R2_FORK_DELTA_EDITS:
+        if new in updated:
+            continue
+        if updated.count(old) != 1:
+            raise ValueError(
+                f"{rel} carries neither the fork delta nor the branded anchor it "
+                "augments; re-derive _R2_FORK_DELTA_EDITS from upstream's current "
+                "r2.py instead of dropping the fork transport layer.")
+        updated = updated.replace(old, new, 1)
+    if "class OutsideArchive" not in updated:
+        updated = updated.rstrip() + "\n\n\n" + _R2_FORK_HELPERS
+    if updated == text:
+        return []
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(updated)
+    return [rel]
+
+
 _VALIDATE_INSTALLED_LD_OLD = '''\
         "LD_LIBRARY_PATH": ":".join((
             str(root / "tools/node" / prefix.relative_to("/") / "lib"),
@@ -11668,6 +11741,7 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     "tests/scripts/test_release_entrypoint.py",
     "tests/scripts/test_release_lanes.py",
     "tests/scripts/test_stable_release.py",
+    "tests/scripts/test_release_version_from_ref.py",
 )
 
 # Upstream reshaped the whole release plane around per-dispatch claim tags while
@@ -11810,25 +11884,22 @@ _FORK_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("channel_releases.advance_termux_apt(", "def reconcile("),
         ("def _unfinished_desktop_head(", "RECONCILE_R2_BUDGET_SECONDS"),
     ),
+    # The fork's test file now also carries the Linux promotion test (adopted
+    # with the sequencer suites), so its absence is no longer the guard: the
+    # fork side still owns the file whole, windows-store fixture included.
     "tests/scripts/test_release_sequencer.py": (
         ("def test_reconcile_promotes_linux_stable_feeds_only_after_actual_publication",),
         ("def test_a_sole_green_draft_waits_without_autopublish",),
-        ("def test_reconcile_promotes_linux_stable_feeds_only_after_actual_publication",),
-    ),
-    # r2.py stays the fork's transport: the fork's public-plane helpers and
-    # OutsideArchive are what its preserved gh_transport.py / stable.py call.
-    "scripts/releases/r2.py": (
-        ("def copy_object(", "def time_budget("),
-        ("def public_artifact_path(", "def read_public_text(", "class OutsideArchive"),
-        ("def copy_object(", "def time_budget("),
+        (),
     ),
     # The only upstream tests this drops are the seven copy_object/time_budget
     # vectors, whose implementation is absent from the fork's r2.py.  The fork's
-    # public-read regression stays (it is in the fork side we take whole).
+    # public-read regression stays (it is in the fork side we take whole), as
+    # does its _stalling_tcp_server helper (copied from upstream's file).
     "tests/scripts/test_release_r2.py": (
         ("def test_copy_object_", "def test_time_budget_"),
         ("def test_public_reads_of_plus_tagged_keys_use_the_raw_path",),
-        ("def test_copy_object_", "def test_time_budget_", "_stalling_tcp_server"),
+        ("def test_copy_object_", "def test_time_budget_"),
     ),
 }
 
@@ -11855,6 +11926,14 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
          "def test_snapshot_carries_revision_bytes_regardless_of_builder_eol_config"),
         ("def test_release_version_comes_from_the_release_identity_not_the_checkout",),
         (),
+    ),
+    # The fork's transport helpers are re-applied after the replay by
+    # _reconcile_r2_fork_deltas; the file body itself is upstream's current
+    # download/cancellation plane, which the fork adopted wholesale.
+    "scripts/releases/r2.py": (
+        ("def _wait_for_retry(", "def download_file("),
+        ("def public_artifact_path(", "class OutsideArchive"),
+        ("def _wait_for_retry(",),
     ),
 }
 
@@ -14329,27 +14408,6 @@ wait_for_update_quiescence 600 || fail "timed out waiting for prior update/build
     return 1
 
 
-def _reconcile_release_version_from_ref_mock(dst: str) -> int:
-    """Align release version-from-ref test mock with published_release_identity contract."""
-    rel = "tests/scripts/test_release_version_from_ref.py"
-    text = _reconcile_budget_read(dst, rel)
-    if text is None:
-        return 0
-    old = (
-        "    def run(argv):\n"
-        "        if argv[:4] == [\"gh\", \"api\", \"--paginate\", \"--slurp\"]:\n"
-        "            return json.dumps([releases])\n"
-    )
-    new = (
-        "    def run(argv):\n"
-        "        if argv[:3] == [\"gh\", \"api\", \"--paginate\"]:\n"
-        "            return json.dumps(releases)\n"
-    )
-    if new in text or old not in text:
-        return 0
-    _reconcile_budget_write(dst, rel, text.replace(old, new, 1))
-    return 1
-
 
 _PM_CLIENT_WORKER_WAIT_TEST = '''"""pm.client must not fail a completed worker result because teardown is slow."""
 from __future__ import annotations
@@ -14791,9 +14849,6 @@ def reconcile_tree(
     if _reconcile_installer_script_e2e_quiescence(dst):
         result.total += 1
         result.fixed.append("tests/install/installer-script-e2e.sh")
-    if _reconcile_release_version_from_ref_mock(dst):
-        result.total += 1
-        result.fixed.append("tests/scripts/test_release_version_from_ref.py")
     if _reconcile_pm_client_worker_wait_test(dst):
         result.total += 1
         result.fixed.append("tests/pm/test_client_worker_wait.py")
@@ -14925,6 +14980,13 @@ def reconcile_tree(
     # LD_LIBRARY_PATH entries ride again after it (see
     # _reconcile_validate_installed_ld_paths).
     for rel in _reconcile_validate_installed_ld_paths(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    # r2.py likewise resolves branded in the replay; the fork transport layer
+    # (raw '+' reads, safe download URL, production origin, archive helpers)
+    # rides again after it.
+    for rel in _reconcile_r2_fork_deltas(dst):
         result.total += 1
         if rel not in result.fixed:
             result.fixed.append(rel)

@@ -105,7 +105,6 @@ from hundredways.updates import (
     _reconcile_installer_script_e2e_quiescence,
     _reconcile_pm_client_slow_worker_exit,
     _reconcile_pm_client_worker_wait_test,
-    _reconcile_release_version_from_ref_mock,
     _reconcile_update_takeover_watchdog,
     _reconcile_windows_e2e_mode_a_timeout,
     _reconcile_windows_e2e_open_app_update_churn,
@@ -113,7 +112,6 @@ from hundredways.updates import (
     _reconcile_installer_script_e2e_quiescence,
     _reconcile_pm_client_slow_worker_exit,
     _reconcile_pm_client_worker_wait_test,
-    _reconcile_release_version_from_ref_mock,
     _reconcile_update_takeover_watchdog,
     _reconcile_windows_e2e_mode_a_timeout,
     _reconcile_windows_e2e_open_app_update_churn,
@@ -290,6 +288,7 @@ from hundredways.updates import (
     _HANDOFF_BUNDLED_WORKFLOW_NEW_8,
     _reconcile_handoff_admission_origin_final,
     _reconcile_validate_installed_ld_paths,
+    _reconcile_r2_fork_deltas,
     ChannelStoreSeamAnchorError,
     _CHANNEL_SEAM_CANARY_WORKFLOW_REL,
     _CHANNEL_SEAM_RELEASES_REL,
@@ -13297,22 +13296,6 @@ def test_reconcile_windows_install_update_e2e_timeout(tmp_path):
     assert _reconcile_windows_install_update_e2e_timeout(str(candidate)) == 0
 
 
-def test_reconcile_release_version_from_ref_mock(tmp_path):
-    candidate = tmp_path / "candidate"
-    target = candidate / "tests" / "scripts" / "test_release_version_from_ref.py"
-    target.parent.mkdir(parents=True)
-    target.write_text(
-        "    def run(argv):\n"
-        '        if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:\n'
-        "            return json.dumps([releases])\n",
-        encoding="utf-8",
-    )
-    assert _reconcile_release_version_from_ref_mock(str(candidate)) == 1
-    updated = target.read_text(encoding="utf-8")
-    assert 'argv[:3] == ["gh", "api", "--paginate"]' in updated
-    assert "json.dumps(releases)" in updated
-    assert "--slurp" not in updated
-    assert _reconcile_release_version_from_ref_mock(str(candidate)) == 0
 
 
 def test_reconcile_pm_client_worker_wait_test_created(tmp_path):
@@ -13480,21 +13463,6 @@ def test_reconcile_windows_install_update_e2e_timeout(tmp_path):
     assert _reconcile_windows_install_update_e2e_timeout(str(candidate)) == 0
 
 
-def test_reconcile_release_version_from_ref_mock(tmp_path):
-    candidate = tmp_path / "candidate"
-    target = candidate / "tests" / "scripts" / "test_release_version_from_ref.py"
-    target.parent.mkdir(parents=True)
-    target.write_text(
-        "    def run(argv):\n"
-        '        if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:\n'
-        "            return json.dumps([releases])\n",
-        encoding="utf-8",
-    )
-    assert _reconcile_release_version_from_ref_mock(str(candidate)) == 1
-    updated = target.read_text(encoding="utf-8")
-    assert 'argv[:3] == ["gh", "api", "--paginate"]' in updated
-    assert "json.dumps(releases)" in updated
-    assert _reconcile_release_version_from_ref_mock(str(candidate)) == 0
 
 
 def test_reconcile_pm_client_worker_wait_test_created(tmp_path):
@@ -13588,6 +13556,60 @@ def test_r2_multipart_collision_keeps_the_branded_upstream_download(tmp_path):
     text = (Path(dst) / rel).read_text()
     assert text == upstream
     assert "fork-stale-download" not in text
+
+
+def test_r2_collision_keeps_branded_and_reapplies_fork_deltas(tmp_path):
+    """The branded download plane wins; the fork transport layer rides again after it."""
+    rel = "scripts/releases/r2.py"
+    base = (
+        "def signed_request():\n    return 'old'\n\n\n"
+        "def read_public_receipt(base, key):\n"
+        "    conn.request('GET', parsed.path)\n"
+    )
+    from hundredways.updates import _HANDOFF_R2_OLD_1
+
+    upstream = (
+        "def signed_request():\n    return 'new'\n\n\n"
+        "def _wait_for_retry():\n    return True\n\n\n"
+        "def download_file():\n    return _wait_for_retry()\n\n\n"
+        + _HANDOFF_R2_OLD_1 + "\n\n"
+        "def download_public_object(base, key, file, headers):\n"
+        "    _download_url(public_artifact_url(base, key), file, headers,\n"
+        "                  expected_size=1, expected_sha256='x', ranged=True)\n\n\n"
+        "def public_url_for(base_url: str, key: str) -> str:\n"
+        "    return f\"{base_url.rstrip('/')}/{quote(key, safe='/')}\"\n\n\n"
+        'DEFAULT_PUBLIC_URL = "https://nastech-assets.nastechresearch.com"\n'
+        "def _copy():\n"
+        "    try:\n"
+        "        root = ET.fromstring(text)  # noqa: S314 -- release tooling runs on CI's stdlib-only Python; parses our own R2 bucket's API response\n"
+        "    except Exception:\n        raise\n"
+    )
+    fork = (
+        "def signed_request():\n    return 'fork-stale'\n\n\n"
+        "class OutsideArchive(ValueError):\n    pass\n\n\n"
+        "def public_artifact_path(base, archive, url):\n    return url\n"
+    )
+    assert _merge_fork_edits(base, upstream, fork)[1] is True
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+    reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
+    text = (Path(dst) / rel).read_text()
+    assert "def _wait_for_retry(" in text and "def download_file(" in text
+    assert "class OutsideArchive" in text and "def public_artifact_path(" in text
+    assert "parsed.path.replace('%2B', '+')" in text
+    assert "safe='/+'" in text and "workers.dev" in text
+    assert "noqa: S314" not in text
+    assert "fork-stale" not in text
+    assert _reconcile_r2_fork_deltas(dst) == []
+
+
+def test_r2_fork_deltas_fail_closed_without_either_shape(tmp_path):
+    """Neither the fork delta nor its branded anchor: refuse instead of shipping r2 bare."""
+    rel = "scripts/releases/r2.py"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text("def signed_request():\n    return 'x'\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="re-derive"):
+        _reconcile_r2_fork_deltas(str(tmp_path))
 
 
 def test_validate_installed_collision_keeps_branded_and_reapplies_ld_paths(tmp_path):
