@@ -12366,7 +12366,11 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
         for key in sorted(declared - present):
             found = available.get(key)
             if found is None:
-                return None
+                # Declared but recorded on neither side: the lock was
+                # already short this entry before the sync, and inventing
+                # a resolution is not the sync's business.  Leave it absent
+                # rather than failing an otherwise coherent lock closed.
+                continue
             group, block = found
             for existing in new_groups:
                 if existing[0] == group:
@@ -12386,32 +12390,147 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     start, end = merged_spans["importers"]
     lines = merged_lines[:start] + rebuilt + merged_lines[end:]
 
-    # Package and snapshot records: union the merged section with the
-    # branded one, branded records winning on duplicate keys.  The merge
-    # can drop records the restored importer entries (transitively)
-    # reference -- a fork-side lock written before a dependency bump lacks
-    # the new version's records entirely -- and a frozen install refuses
-    # the lock when a referenced record is missing.  Records only the
-    # merged side carries (the fork's pinned packages) survive untouched;
-    # records nothing references are inert.
+    # Package and snapshot records the synced importers reference must
+    # exist -- transitively.  The merge can drop records a restored entry
+    # needs (a fork-side lock written before a dependency bump lacks the
+    # new version's records entirely), and a frozen install refuses the
+    # lock when a referenced record is missing.  Walk the reference
+    # closure from the importer entries through whichever block will be
+    # in the final lock (merged when present, branded when restored) and
+    # restore only the missing branded records.  Records nothing
+    # references keep their merged state untouched -- including the
+    # fork's pinned packages and the superseded upstream records the
+    # hunk resolution already dropped.
+    def _block_dependencies(block: list[str]) -> list[tuple[str, str]]:
+        deps: list[tuple[str, str]] = []
+        in_deps = False
+        for raw in block:
+            stripped = raw.rstrip("\n")
+            if not stripped.strip():
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if indent == 4 and stripped.strip().rstrip(":") in ("dependencies", "optionalDependencies"):
+                in_deps = True
+                continue
+            if indent <= 4:
+                in_deps = False
+                continue
+            if in_deps and indent == 6:
+                dep_match = re.match(r"^      ('(?:[^']|'')*'|[^:\s][^:]*):\s*(\S.*?)\s*$", stripped)
+                if dep_match is not None:
+                    dep_key = dep_match.group(1)
+                    if dep_key.startswith("'"):
+                        dep_key = dep_key[1:-1].replace("''", "'")
+                    dep_version = dep_match.group(2)
+                    if len(dep_version) >= 2 and dep_version[0] == dep_version[-1] and dep_version[0] in "'\"":
+                        dep_version = dep_version[1:-1]
+                    deps.append((dep_key, dep_version))
+        return deps
+
+    def _find_section_block(blocks: dict[str, list[str]], prefix: str) -> str | None:
+        if prefix in blocks:
+            return prefix
+        for candidate in blocks:
+            if candidate.startswith(prefix + "("):
+                return candidate
+        return None
+
+    def _entry_version(block: list[str]) -> str | None:
+        match = re.search(r"^\s+version:\s*'?([^'\s]+)'?\s*$", "".join(block), re.M)
+        return match.group(1) if match else None
+
+    # One worklist across both sections: a restored snapshot can reference
+    # packages the packages walk has not seen (and vice versa), so deps
+    # from either section's final block enqueue into both queues.
+    # Packages key on the core version; snapshots key on the full
+    # peer-suffixed version an entry or a snapshot dependency names.
+    section_blocks: dict[str, tuple[dict[str, list[str]], dict[str, list[str]]]] = {}
+    spans_now = _lockfile_top_level_spans(lines)
     for section in ("packages", "snapshots"):
-        spans = _lockfile_top_level_spans(lines)
-        if section not in spans or section not in ours_spans:
+        if section in spans_now and section in ours_spans:
+            section_blocks[section] = (
+                _lockfile_section_blocks(lines, spans_now[section]),
+                _lockfile_section_blocks(ours_lines, ours_spans[section]),
+            )
+    restored_by_section: dict[str, list[str]] = {"packages": [], "snapshots": []}
+    restored_keys_by_section: dict[str, set[str]] = {"packages": set(), "snapshots": set()}
+    visited: set[tuple[str, str, str]] = set()
+    package_queue: list[tuple[str, str]] = []
+    snapshot_queue: list[tuple[str, str]] = []
+    for key, block in referenced:
+        version = _entry_version(block)
+        if version is not None:
+            package_queue.append((key, version))
+            snapshot_queue.append((key, version))
+    if "packages" not in section_blocks:
+        package_queue = []
+    if "snapshots" not in section_blocks:
+        snapshot_queue = []
+    while package_queue or snapshot_queue:
+        while package_queue:
+            key, version = package_queue.pop()
+            core = version.split("(", 1)[0]
+            if not core[:1].isdigit():
+                continue
+            identity = ("packages", key, core)
+            if identity in visited:
+                continue
+            visited.add(identity)
+            if "packages" not in section_blocks:
+                return None
+            merged_blocks, ours_blocks = section_blocks["packages"]
+            prefix = f"{key}@{core}"
+            present_key = _find_section_block(merged_blocks, prefix)
+            final_block = merged_blocks[present_key] if present_key else None
+            if final_block is None:
+                source_key = _find_section_block(ours_blocks, prefix)
+                if source_key is None:
+                    return None
+                final_block = ours_blocks[source_key]
+                if source_key not in restored_keys_by_section["packages"]:
+                    restored_keys_by_section["packages"].add(source_key)
+                    restored_by_section["packages"].extend(final_block)
+            for dep_key, dep_version in _block_dependencies(final_block):
+                if dep_version[:1].isdigit():
+                    package_queue.append((dep_key, dep_version))
+                    snapshot_queue.append((dep_key, dep_version))
+        while snapshot_queue:
+            key, version = snapshot_queue.pop()
+            if not version.split("(", 1)[0][:1].isdigit():
+                continue  # workspace links and file/git specifiers carry no snapshot record
+            identity = ("snapshots", key, version)
+            if identity in visited:
+                continue
+            visited.add(identity)
+            if "snapshots" not in section_blocks:
+                return None
+            merged_blocks, ours_blocks = section_blocks["snapshots"]
+            exact = f"{key}@{version}"
+            final_block = merged_blocks.get(exact)
+            if final_block is None:
+                candidates = [
+                    candidate for candidate in ours_blocks
+                    if candidate == exact or candidate.startswith(exact + "(")
+                ]
+                if len(candidates) != 1:
+                    return None
+                final_block = ours_blocks[candidates[0]]
+                if candidates[0] not in restored_keys_by_section["snapshots"]:
+                    restored_keys_by_section["snapshots"].add(candidates[0])
+                    restored_by_section["snapshots"].extend(final_block)
+            for dep_key, dep_version in _block_dependencies(final_block):
+                if dep_version[:1].isdigit():
+                    package_queue.append((dep_key, dep_version))
+                    snapshot_queue.append((dep_key, dep_version))
+    for section, restored in restored_by_section.items():
+        if not restored or section not in section_blocks:
             continue
-        merged_blocks = _lockfile_section_blocks(lines, spans[section])
-        ours_blocks = _lockfile_section_blocks(ours_lines, ours_spans[section])
-        unioned: list[str] = []
-        seen: set[str] = set()
-        for key, block in merged_blocks.items():
-            seen.add(key)
-            unioned.extend(ours_blocks.get(key, block))
-        for key, block in ours_blocks.items():
-            if key not in seen:
-                unioned.extend(block)
+        spans = _lockfile_top_level_spans(lines)
         section_start, section_end = spans[section]
-        header = lines[section_start]
-        lead_blank = ["\n"] if lines[section_start + 1:section_end] and not lines[section_start + 1].strip() else []
-        lines = lines[:section_start] + [header, *lead_blank, *unioned] + lines[section_end:]
+        insert_at = section_end
+        while insert_at > section_start and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        lines = lines[:insert_at] + restored + ["\n"] + lines[insert_at:]
 
     # The top-level overrides records are declarations too: pnpm compares
     # them against pnpm-workspace.yaml, so a clean merge that kept fork
@@ -12566,20 +12685,30 @@ def _resolve_pnpm_lock_divergence(
         merged, dst, pinned)
     if unresolved or "<<<<<<<" in resolved or ">>>>>>>" in resolved:
         return None
-    if f"'@playwright/test@{playwright}':" not in resolved:
+    # Hunk resolution governs only the conflicted regions; clean regions
+    # may still carry fork records the candidate manifests no longer
+    # declare (the same stale-wins shape as the conflict-free case), and
+    # dropped branded package records may leave resolved entries pointing
+    # at versions the lock no longer carries.  Re-derive every importer
+    # from the manifests on the resolved text before judging it: the
+    # sync replaces stale specifiers with the branded entries and
+    # restores missing records, so the version checks below run against
+    # the manifest-coherent result rather than the raw hunk outcome.
+    synced = _sync_lockfile_importers_to_manifests(dst, resolved, ours)
+    if synced is None:
         return None
-    if playwright != "1.64.0" and "'@playwright/test@1.64.0':" in resolved:
+    if f"'@playwright/test@{playwright}':" not in synced:
         return None
-    if not all(pin in resolved for pin in fork_pins):
+    if not all(pin in synced for pin in fork_pins):
         return None
     # Entry keys with their colon, not bare substrings: a fabricated bare
     # ``glob@14.0.3`` line satisfied the substring form while leaving the
     # lock unparseable and the pinned package missing.
-    if not all(f"{name}@{version}:" in resolved for name, version in pinned):
+    if not all(f"{name}@{version}:" in synced for name, version in pinned):
         return None
-    if rules.transform_text(resolved) != resolved:
+    if rules.transform_text(synced) != synced:
         return None
-    return resolved
+    return synced
 
 
 def _test_function_names(text: str) -> set[str]:
