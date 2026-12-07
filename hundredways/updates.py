@@ -11850,6 +11850,10 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     "tests/scripts/test_release_lanes.py",
     "tests/scripts/test_stable_release.py",
     "tests/scripts/test_release_version_from_ref.py",
+    # The fork's canary policy keeps Termux on (its lanes.py is fork-preferred
+    # above); upstream's graph test now asserts the opposite, so the fork's
+    # copy wins its hunks.
+    "tests/ci/test_stable_release_graph.py",
 )
 
 # Upstream reshaped the whole release plane around per-dispatch claim tags while
@@ -17303,6 +17307,8 @@ def test_the_default_builds_everything_but_termux_and_diagnostic_linux():
     assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux", "linux"}
     assert lane_set.select() == lane_set.DEFAULT
     assert "linux" in lane_set.CANARY
+    assert "termux" not in lane_set.CANARY
+    assert "termux" in lane_set.select(policy="canary", with_=["termux"])
     assert not lane_set.has_bundles(["linux"])
     assert lane_set.DIAGNOSTIC_CALLS.isdisjoint(lane_set.CANDIDATE_CALLS)
 ''',
@@ -17312,7 +17318,9 @@ def test_the_default_builds_everything_but_termux_and_diagnostic_linux():
 # build is in the default set.  What stays out: windows-store (Partner Center needs the
 # MS_STORE_* credentials this fork has never had), and smoke and upgrade (they gate on a
 # signed desktop channel).
-OUT_OF_DEFAULT = {"windows-store", "smoke", "upgrade"}
+# windows-store/smoke/upgrade: signing-credential lanes (see lanes.DEFAULT).
+# linux: diagnostic AppImage lane, opt-in like upstream.
+OUT_OF_DEFAULT = {"windows-store", "smoke", "upgrade", "linux"}
 
 
 def test_the_default_ships_every_lane_this_fork_publishes():
@@ -17323,8 +17331,7 @@ def test_the_default_ships_every_lane_this_fork_publishes():
     (
         r'''    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES)),
 ''',
-        r'''    # Termux is in this fork's default already, so opting into it adds no lane.
-    ({"with_": ["termux"]}, set(lane_set.DEFAULT)),
+        r'''    ({"with_": ["windows-store", "termux"]}, set(lane_set.DEFAULT) | {"windows-store"}),
 ''',
     ),
     (
