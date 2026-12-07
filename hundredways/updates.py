@@ -1706,6 +1706,82 @@ def _sort_brand_import_statements(text: str) -> str:
     return "\n".join(out)
 
 
+_BRAND_NAMED_IMPORT_RE = re.compile(
+    r"import\s+(?:type\s+)?\{(?P<names>[^}]*)\}\s*from\s*(?P<quote>['\"])[^'\"]+(?P=quote)"
+)
+
+
+def _sort_brand_named_import_blocks(text: str) -> str:
+    """Sort names inside ``import { ... } from '...'`` blocks (natural, ascending).
+
+    ``perfectionist/sort-named-imports`` is an error in the shared lint config.
+    The rename moves names across the collator order (``isHermesCloudUrl``
+    sorts after ``HERMES_CLOUD_MANAGED`` upstream, ``isNastechCloudUrl``
+    before ``NASTECH_CLOUD_MANAGED`` once branded), and fork-authored blocks
+    were sorted under the fork's warn-level rule.  Blocks carrying comments
+    are left alone; entries keep their ``type`` prefixes.
+    """
+
+    def repl(match: re.Match) -> str:
+        names_text = match.group("names")
+        if "/" in names_text or "*" in names_text:
+            return match.group(0)
+        entries = [entry.strip() for entry in names_text.split(",") if entry.strip()]
+
+        def sort_key(entry: str) -> tuple:
+            base = re.sub(r"^type\s+", "", entry)
+            return (_brand_natural_key(base.split(" as ")[0].strip()), entry)
+
+        if len(entries) < 2:
+            return match.group(0)
+        ordered = sorted(entries, key=sort_key)
+        if ordered == entries:
+            return match.group(0)
+        whole = match.group(0)
+        if "\n" not in names_text:
+            rebuilt = " " + ", ".join(ordered) + " "
+        else:
+            indent_match = re.search(r"\n([ \t]*)\S", names_text)
+            indent = indent_match.group(1) if indent_match else "  "
+            rebuilt = "\n" + ",\n".join(f"{indent}{entry}" for entry in ordered) + "\n"
+        start = whole.index("{") + 1
+        end = whole.index("}")
+        return whole[:start] + rebuilt + whole[end:]
+
+    return _BRAND_NAMED_IMPORT_RE.sub(repl, text)
+
+
+def _reconcile_desktop_import_order(dst: str) -> list[str]:
+    """Re-sort the desktop workspace's import blocks to the lint config's order.
+
+    The fork's desktop files were sorted under its warn-level ESLint rule,
+    whose grouping matches the shared config's but whose violations never
+    failed a build; the candidate lints at error level, where the rename
+    (``@hermes/...`` -> ``@nastech/...``) additionally reorders natural
+    collation inside every block that mixes the two.  Same sorter the TUI
+    workspace uses, plus the named-member sorters, over the desktop tree.
+    """
+    repaired: list[str] = []
+    for rel in _walk_files(dst):
+        if not rel.startswith("apps/desktop/") or not rel.endswith((".ts", ".tsx", ".mts", ".cts")):
+            continue
+        if is_locked_path(rel) or is_immutable_path(rel):
+            continue
+        path = os.path.join(dst, *rel.split("/"))
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        updated = _sort_brand_named_export_blocks(
+            _sort_brand_named_import_blocks(_sort_brand_import_statements(text)))
+        if updated != text:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            repaired.append(rel)
+    return repaired
+
+
 def _reconcile_ui_tui_import_order(dst: str) -> list[str]:
     """Re-sort the TUI workspace's import blocks after the rename."""
     repaired: list[str] = []
@@ -14565,6 +14641,10 @@ def reconcile_tree(
     for rel in _reconcile_ui_tui_import_order(dst):
         result.total += 1
         result.fixed.append(rel)
+    for rel in _reconcile_desktop_import_order(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
     for rel in _reconcile_floating_promise_sites(dst):
         result.total += 1
         result.fixed.append(rel)

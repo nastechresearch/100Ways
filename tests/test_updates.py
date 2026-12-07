@@ -98,8 +98,10 @@ from hundredways.updates import (
     _reconcile_pnpm_lock_final_sync,
     _reconcile_shared_named_export_order,
     _reconcile_ui_tui_import_order,
+    _reconcile_desktop_import_order,
     _sort_brand_import_statements,
     _sort_brand_named_export_blocks,
+    _sort_brand_named_import_blocks,
     _reconcile_brand_relative_export_order,
     _reconcile_desktop_notification_timer_teardown,
     _reconcile_installer_script_e2e_quiescence,
@@ -13801,6 +13803,32 @@ def test_ui_tui_import_blocks_are_resorted_after_rename():
     assert updated.index("'react'") > updated.index("'@nastech/ink'")
     assert updated.index("../i18n/runtime.js") > updated.index("'react'")
     assert _sort_brand_import_statements(updated) == updated
+
+
+def test_desktop_import_blocks_are_resorted_to_the_lint_order(tmp_path):
+    """Desktop files sorted under the fork's warn-level rule must meet the error-level order."""
+    text = (
+        "import { NastechGateway } from '@/nastech'\n"
+        "import { McpTestResult } from '@/lib/mcp'\n"
+        "import {\n"
+        "  NASTECH_CLOUD_MANAGED,\n"
+        "  isNastechCloudUrl,\n"
+        "} from '@/lib/cloud'\n"
+    )
+    updated = _sort_brand_named_import_blocks(_sort_brand_import_statements(text))
+    lines = updated.splitlines()
+    assert lines.index("} from '@/lib/cloud'") == 3
+    assert lines.index("import { McpTestResult } from '@/lib/mcp'") == 4
+    assert lines.index("import { NastechGateway } from '@/nastech'") == 5
+    assert updated.index("isNastechCloudUrl") < updated.index("NASTECH_CLOUD_MANAGED")
+    assert _sort_brand_named_import_blocks(
+        _sort_brand_import_statements(updated)) == updated
+    # The reconcile walks only the desktop tree and is idempotent.
+    target = tmp_path / "apps/desktop/src/x.ts"
+    target.parent.mkdir(parents=True)
+    target.write_text(text, encoding="utf-8")
+    assert _reconcile_desktop_import_order(str(tmp_path)) == ["apps/desktop/src/x.ts"]
+    assert _reconcile_desktop_import_order(str(tmp_path)) == []
 
 
 def test_floating_promise_sites_are_voided(tmp_path):
