@@ -6640,16 +6640,20 @@ _HANDOFF_MODULE_NEW_9 = """\
     credentials = chosen.credentials() if public_base is None else None
 """
 _HANDOFF_MODULE_OLD_10 = """\
-            r2.download_object(creds, base, bucket, key,
+            r2.download_object(
+                creds, base, bucket, key, root / row["path"], r2.amz_timestamp(),
 """
 _HANDOFF_MODULE_NEW_10 = """\
-            chosen.download_object(creds, base, bucket, key,
+            store().download_object(
+                creds, base, bucket, key, root / row["path"], r2.amz_timestamp(),
 """
 _HANDOFF_MODULE_OLD_11 = """\
-            r2.download_public_object(public_base, key, root / row["path"],
+            r2.download_public_object(
+                public_base, key, root / row["path"],
 """
 _HANDOFF_MODULE_NEW_11 = """\
-            chosen.download_public_object(public_base, key, root / row["path"],
+            store(public_base).download_public_object(
+                public_base, key, root / row["path"],
 """
 _HANDOFF_MODULE_EDITS = (
     (_HANDOFF_MODULE_OLD_1, _HANDOFF_MODULE_NEW_1),

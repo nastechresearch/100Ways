@@ -269,6 +269,7 @@ from hundredways.updates import (
     DesktopReleaseLegAnchorError,
     _BUNDLED_LEG_MARKERS,
     _BUNDLED_WORKFLOW_EDITS,
+    _BUNDLED_MOVED_LEG_EDITS,
     _BUNDLED_WORKFLOW_REL,
     _BUNDLED_UNSIGNED_LEGS_OLD_3,
     _BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED,
@@ -1332,8 +1333,8 @@ def test_desktop_release_leg_guards_apply_the_ruamel_wrapped_macos_recorder(tmp_
     path = candidate.joinpath(*_BUNDLED_WORKFLOW_REL.split("/"))
     path.parent.mkdir(parents=True, exist_ok=True)
     text = BUNDLED_TIP_WORKFLOW.read_text(encoding="utf-8")
-    assert text.count(_BUNDLED_UNSIGNED_LEGS_OLD_3) == 1
-    text = text.replace(_BUNDLED_UNSIGNED_LEGS_OLD_3, _BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED, 1)
+    # Upstream's current tip already ships the ruamel-wrapped recorder shape.
+    assert text.count(_BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED) == 1
     path.write_text(text, encoding="utf-8")
 
     assert _reconcile_desktop_release_leg_guards(str(candidate)) == [_BUNDLED_WORKFLOW_REL]
@@ -1358,8 +1359,8 @@ def test_desktop_release_leg_guards_ignore_a_tree_without_the_workflow(tmp_path)
     assert _reconcile_desktop_release_leg_guards(str(tmp_path / "absent")) == []
 
 
-# Upstream's release workflow as the sync actually sees it -- the branded bytes at 71736c9f32,
-# upstream's tip when the handoff plane was derived.  The tree the tests above build from
+# Upstream's release workflow as the sync actually sees it -- the branded bytes at
+# fd383f049397, upstream's tip when the handoff table was last re-derived.  The tree the tests above build from
 # ``_BUNDLED_WORKFLOW_EDITS`` is self-consistent by construction: it proves the table applies,
 # never that the table names bytes upstream still ships, which is how a retired leg could sit
 # in it unnoticed.  These two read the real file.
@@ -1372,9 +1373,13 @@ def test_every_release_leg_anchor_names_bytes_upstream_still_ships():
     text = BUNDLED_TIP_WORKFLOW.read_text(encoding="utf-8")
 
     for old, new in _BUNDLED_WORKFLOW_EDITS:
+        # A moved layout stands in for its primary anchor: exactly one variant
+        # of the pair ships in upstream's current file.
+        variants = ((old, new),) + _BUNDLED_MOVED_LEG_EDITS.get(old, ())
+        hits = [(before, after) for before, after in variants if text.count(before) == 1]
         head = old.strip().splitlines()[0][:60]
-        assert text.count(old) == 1, f"anchor is absent or ambiguous in upstream's file: {head}"
-        assert new not in text, f"the fork's replacement is already upstream's text: {head}"
+        assert len(hits) == 1, f"anchor is absent or ambiguous in upstream's file: {head}"
+        assert hits[0][1] not in text, f"the fork's replacement is already upstream's text: {head}"
 
 
 def test_the_release_leg_guards_land_on_upstreams_real_workflow(tmp_path):
