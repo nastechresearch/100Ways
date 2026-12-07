@@ -99,6 +99,7 @@ from hundredways.updates import (
     _reconcile_shared_named_export_order,
     _reconcile_ui_tui_import_order,
     _reconcile_desktop_import_order,
+    _reconcile_desktop_overview_link_expectation,
     _sort_brand_import_statements,
     _sort_brand_named_export_blocks,
     _sort_brand_named_import_blocks,
@@ -13560,6 +13561,35 @@ def test_r2_multipart_collision_keeps_the_branded_upstream_download(tmp_path):
     assert "fork-stale-download" not in text
 
 
+def test_e2e_desktop_core_collision_keeps_the_branded_sharded_shape(tmp_path):
+    """The fork's unsharded timeout-30 copy must not drop upstream's shard matrix."""
+    rel = ".github/workflows/e2e-desktop-core.yml"
+    base = (
+        "  core:\n"
+        "    name: Desktop core E2E (Linux)\n"
+        "    timeout-minutes: 40\n"
+    )
+    upstream = (
+        "  core:\n"
+        "    name: Desktop core E2E (Linux, ${{ matrix.shard }}/${{ strategy.job-total }})\n"
+        "    timeout-minutes: 40\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        shard: [1, 2, 3]\n"
+    )
+    fork = (
+        "  core:\n"
+        "    name: Desktop core E2E (Linux)\n"
+        "    timeout-minutes: 30\n"
+    )
+    assert _merge_fork_edits(base, upstream, fork)[1] is True
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+    reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
+    text = (Path(dst) / rel).read_text()
+    assert text == upstream
+    assert "matrix.shard" in text and "timeout-minutes: 40" in text
+
+
 def test_r2_collision_keeps_branded_and_reapplies_fork_deltas(tmp_path):
     """The branded download plane wins; the fork transport layer rides again after it."""
     rel = "scripts/releases/r2.py"
@@ -13829,6 +13859,22 @@ def test_desktop_import_blocks_are_resorted_to_the_lint_order(tmp_path):
     target.write_text(text, encoding="utf-8")
     assert _reconcile_desktop_import_order(str(tmp_path)) == ["apps/desktop/src/x.ts"]
     assert _reconcile_desktop_import_order(str(tmp_path)) == []
+
+
+def test_desktop_overview_link_expectation_follows_the_branded_fixture(tmp_path):
+    """The branded fixture URL gains the repo segment; the expectation must name it too."""
+    rel = "apps/desktop/src/app/redesign/overview-pane.test.tsx"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "expect(within(items).getByRole('button', { name: /nastechresearch\\.github\\.io\\/release/ })).toBeTruthy()\n"
+        "const url = 'Review https://nastechresearch.github.io/nastech-agent/release before shipping.'\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == [rel]
+    updated = path.read_text(encoding="utf-8")
+    assert r"/nastechresearch\.github\.io\/nastech-agent\/release/" in updated
+    assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == []
 
 
 def test_floating_promise_sites_are_voided(tmp_path):

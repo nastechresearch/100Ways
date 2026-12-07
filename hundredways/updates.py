@@ -1782,6 +1782,38 @@ def _reconcile_desktop_import_order(dst: str) -> list[str]:
     return repaired
 
 
+def _reconcile_desktop_overview_link_expectation(dst: str) -> list[str]:
+    """Align the overview-pane link expectation with the branded fixture URL.
+
+    Upstream's group-chat test expects the link button to be named by its
+    fixture URL (``nousresearch.com/release``).  Branding rewrites the
+    fixture URL to the fork's GitHub Pages release URL, which gains the
+    ``/nastech-agent`` path segment, but the host-only regex the branding
+    produces no longer matches the rendered accessible name
+    (``nastechresearch.github.io/nastech-agent/release``).  Rewrite that
+    one expectation to the branded fixture's full path; fail closed when
+    neither form ships.
+    """
+    rel = "apps/desktop/src/app/redesign/overview-pane.test.tsx"
+    path = os.path.join(dst, *rel.split("/"))
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    old = r"/nastechresearch\.github\.io\/release/"
+    new = r"/nastechresearch\.github\.io\/nastech-agent\/release/"
+    if new in text:
+        return []
+    if text.count(old) != 1:
+        raise ValueError(
+            f"{rel} carries neither the branded-fixture link expectation nor "
+            "its host-only predecessor; re-derive the anchor from upstream's "
+            "current overview-pane test instead of weakening the assertion.")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text.replace(old, new, 1))
+    return [rel]
+
+
 def _reconcile_ui_tui_import_order(dst: str) -> list[str]:
     """Re-sort the TUI workspace's import blocks after the rename."""
     repaired: list[str] = []
@@ -12003,6 +12035,14 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("def test_release_version_comes_from_the_release_identity_not_the_checkout",),
         (),
     ),
+    # Upstream sharded the desktop-core E2E matrix and raised the hang bound;
+    # the fork's copy predates both (unsharded, timeout 30).  The branded
+    # sharded shape is the correct candidate text.
+    ".github/workflows/e2e-desktop-core.yml": (
+        ("matrix.shard", "Desktop core E2E (Linux,", "timeout-minutes: 40"),
+        ("Desktop core E2E (Linux)",),
+        ("matrix.shard",),
+    ),
     # The fork's transport helpers are re-applied after the replay by
     # _reconcile_r2_fork_deltas; the file body itself is upstream's current
     # download/cancellation plane, which the fork adopted wholesale.
@@ -12024,6 +12064,8 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
         "def test_a_sole_green_draft_waits_without_autopublish",
         "def test_a_sole_green_draft_waits_without_autopublish",
     ),
+    ".github/workflows/e2e-desktop-core.yml": (
+        "Desktop core E2E (Linux", "Desktop core E2E (Linux"),
     "scripts/releases/r2.py": ("def signed_request(", "def signed_request("),
     "tests/scripts/test_release_r2.py": ("r2_server", "r2_server"),
     "scripts/releases/job_groups.py": ("JOB_GROUPS", "JOB_GROUPS"),
@@ -12058,15 +12100,19 @@ def _resolve_owned_plane_whole_file(
             and all(anchor in theirs for anchor in fork_need)
             and all(anchor not in theirs for anchor in fork_absent)):
         return False
-    # A branded candidate and the fork's own file must both be brand fixed
-    # points: writing a side that is not would be re-branded by conformance.
-    if rules.transform_text(ours) != ours or rules.transform_text(theirs) != theirs:
-        return False
+    # The winning side must be a brand fixed point: writing a side that is
+    # not would be re-branded by conformance.  The losing side need not be --
+    # it is discarded, and for upstream-authoritative files the fork's copy
+    # legitimately carries pre-branding bytes (its production origin) that
+    # the post-replay fork-delta edits then re-apply.
     winner = theirs if fork_spec is not None else ours
-    try:
-        ast.parse(winner)
-    except SyntaxError:
+    if rules.transform_text(winner) != winner:
         return False
+    if rel.endswith(".py"):
+        try:
+            ast.parse(winner)
+        except SyntaxError:
+            return False
     fork_tests = _test_function_names(theirs)
     winner_tests = _test_function_names(winner)
     if not fork_tests <= winner_tests:
@@ -14642,6 +14688,10 @@ def reconcile_tree(
         result.total += 1
         result.fixed.append(rel)
     for rel in _reconcile_desktop_import_order(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_desktop_overview_link_expectation(dst):
         result.total += 1
         if rel not in result.fixed:
             result.fixed.append(rel)
