@@ -67,23 +67,41 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            # The probe timed out and went away (the /slow case): the late
+            # answer has nowhere to go, and that is the expected outcome,
+            # not a handler failure worth a traceback.
+            pass
 
     def log_message(self, *args) -> None:  # keep pytest output clean
         pass
 
 
+class _Server(http.server.ThreadingHTTPServer):
+    # Handler threads are joined by server_close() instead of being left
+    # daemon-detached: a handler still answering (the /slow sleep) must
+    # never be writing to its socket while the interpreter finalizes --
+    # that race aborts the whole test process at shutdown
+    # (_enter_buffered_busy) after every test has already passed.
+    daemon_threads = False
+    block_on_close = True
+
+
 @pytest.fixture(scope="module")
 def server():
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    httpd = _Server(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{httpd.server_address[1]}"
     finally:
         httpd.shutdown()
+        httpd.server_close()
         thread.join(timeout=5)
+        assert not thread.is_alive()
 
 
 def policy(**overrides) -> UrlPolicy:
