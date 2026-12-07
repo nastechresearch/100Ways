@@ -86,6 +86,20 @@ from hundredways.updates import (
     _reconcile_connector_test_guest_offline,
     _reconcile_credential_display_test,
     _reconcile_desktop_export_order,
+    _reconcile_browser_log_redaction_keys,
+    _reconcile_catalog_ensure_sorted_installed,
+    _reconcile_ci_budgets_js_legs,
+    _reconcile_desktop_smoke_controller_ref,
+    _reconcile_desktop_workflow_canary_tags,
+    _reconcile_desktop_workflow_notary_preflight,
+    _reconcile_floating_promise_sites,
+    _reconcile_js_check_skip_containment,
+    _reconcile_pm_wire_write_resilience,
+    _reconcile_pnpm_lock_final_sync,
+    _reconcile_shared_named_export_order,
+    _reconcile_ui_tui_import_order,
+    _sort_brand_import_statements,
+    _sort_brand_named_export_blocks,
     _reconcile_brand_relative_export_order,
     _reconcile_desktop_notification_timer_teardown,
     _reconcile_installer_script_e2e_quiescence,
@@ -158,6 +172,8 @@ from hundredways.updates import (
     _resolve_owned_plane_whole_file,
     ForkDivergenceMergeError,
     _merge_fork_edits,
+    _resolve_pnpm_lock_divergence,
+    _sync_lockfile_importers_to_manifests,
     _resolve_import_conflict_hunks,
     _resolve_collision_taking_branded_test,
     _resolve_hunks_taking_ours_keep_manifest_deps,
@@ -10534,6 +10550,143 @@ def test_pnpm_lock_conflict_takes_the_candidate_manifests_side(tmp_path):
     assert "<<<<<<<" not in text
 
 
+# A clean three-way merge can still be manifest-incoherent: the baseline lock
+# already carries upstream's root tooling migration (oxlint), the fork lock
+# never adopted it (eslint root), and upstream's only later change is in a
+# different importer.  The fork side alone "changes" the root importer and
+# the package records, so the merge takes fork records under a manifest that
+# declares upstream's set -- and a frozen install refuses the result.
+_LOCK_ROOT_BASE = """lockfileVersion: '9.0'
+
+overrides:
+  lodash: 4.17.21
+  dompurify: 3.5.0
+
+importers:
+  .:
+    devDependencies:
+      oxlint:
+        specifier: 1.94.0
+        version: 1.94.0
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+  apps/desktop:
+    dependencies:
+      '@playwright/test':
+        specifier: 1.65.0
+        version: 1.65.0
+
+packages:
+  oxlint@1.94.0:
+    resolution: {integrity: sha512-oxlint}
+
+  typescript@5.9.3:
+    resolution: {integrity: sha512-ts}
+
+  filler-one:
+    resolution: {integrity: sha512-fill1}
+
+  filler-two:
+    resolution: {integrity: sha512-fill2}
+
+  '@playwright/test@1.65.0':
+    resolution: {integrity: sha512-pw-old}
+
+snapshots:
+  oxlint@1.94.0:
+
+  typescript@5.9.3:
+
+  '@playwright/test@1.65.0':
+"""
+
+_LOCK_ROOT_UPSTREAM = _LOCK_ROOT_BASE
+
+_LOCK_ROOT_FORK = _LOCK_ROOT_BASE.replace(
+    "  lodash: 4.17.21",
+    "  glob@>=9: 14.0.3\n  minimatch@>=7: 11.0.4\n  lodash: 4.17.21",
+).replace(
+    "  dompurify: 3.5.0",
+    "  dompurify: 3.4.17",
+).replace(
+    "      oxlint:\n        specifier: 1.94.0\n        version: 1.94.0\n"
+    "      typescript:\n        specifier: 5.9.3\n        version: 5.9.3",
+    "      eslint:\n        specifier: 9.0.0\n        version: 9.0.0\n"
+    "      globals:\n        specifier: 15.0.0\n        version: 15.0.0",
+).replace(
+    "  oxlint@1.94.0:\n    resolution: {integrity: sha512-oxlint}\n\n"
+    "  typescript@5.9.3:\n    resolution: {integrity: sha512-ts}\n",
+    "  eslint@9.0.0:\n    resolution: {integrity: sha512-eslint}\n\n"
+    "  glob@14.0.3:\n    resolution: {integrity: sha512-glob}\n\n"
+    "  minimatch@11.0.4:\n    resolution: {integrity: sha512-minimatch}\n",
+).replace(
+    "  oxlint@1.94.0:\n\n  typescript@5.9.3:\n",
+    "  eslint@9.0.0:\n\n  glob@14.0.3:\n\n  minimatch@11.0.4:\n",
+).replace(
+    "        specifier: 1.65.0\n        version: 1.65.0",
+    "        specifier: 1.64.0\n        version: 1.64.0",
+).replace(
+    "  '@playwright/test@1.65.0':\n    resolution: {integrity: sha512-pw-old}",
+    "  '@playwright/test@1.64.0':\n    resolution: {integrity: sha512-pw-fork}",
+)
+
+
+def test_pnpm_lock_clean_merge_is_synced_to_the_manifests(tmp_path):
+    """Clean is not coherent: fork root records must yield to the manifests."""
+    import yaml
+
+    rules = BrandingRules()
+    for text in (_LOCK_ROOT_BASE, _LOCK_ROOT_UPSTREAM, _LOCK_ROOT_FORK):
+        assert rules.transform_text(text) == text
+
+    root = tmp_path / "package.json"
+    root.write_text(json.dumps({
+        "devDependencies": {"oxlint": "1.94.0", "typescript": "5.9.3"},
+    }))
+    desktop = tmp_path / "apps" / "desktop" / "package.json"
+    desktop.parent.mkdir(parents=True)
+    desktop.write_text(json.dumps({
+        "dependencies": {"@playwright/test": "1.65.0"},
+    }))
+    (tmp_path / "pnpm-workspace.yaml").write_text(
+        "overrides:\n"
+        "  lodash: 4.17.21\n"
+        "  dompurify: 3.5.0\n"
+        "  'glob@>=9': 14.0.3\n"
+        "  'minimatch@>=7': 11.0.4\n",
+        encoding="utf-8",
+    )
+
+    # The premise, checked directly: the clean merge keeps the fork root.
+    merged, conflict = _merge_fork_edits(
+        _LOCK_ROOT_BASE, _LOCK_ROOT_UPSTREAM, _LOCK_ROOT_FORK)
+    assert not conflict
+    assert "      eslint:" in merged
+
+    resolved = _resolve_pnpm_lock_divergence(
+        str(tmp_path), _LOCK_ROOT_UPSTREAM, _LOCK_ROOT_FORK,
+        _LOCK_ROOT_BASE, rules)
+    assert resolved is not None
+    assert "      eslint:" not in resolved
+    assert "      oxlint:\n        specifier: 1.94.0" in resolved
+    assert "      typescript:\n        specifier: 5.9.3" in resolved
+    assert "  oxlint@1.94.0:" in resolved
+    assert "  typescript@5.9.3:" in resolved
+    assert "specifier: 1.65.0" in resolved
+    assert "specifier: 1.64.0" not in resolved
+    assert "'@playwright/test@1.65.0':" in resolved
+    assert "glob@>=9: 14.0.3" in resolved
+    assert "minimatch@11.0.4:" in resolved
+    assert "  dompurify: 3.5.0" in resolved
+    assert "dompurify: 3.4.17" not in resolved
+    assert "<<<<<<<" not in resolved
+    yaml.safe_load(resolved)
+    # The sync is a fixed point on its own output.
+    assert _sync_lockfile_importers_to_manifests(
+        str(tmp_path), resolved, _LOCK_ROOT_UPSTREAM) == resolved
+
+
 # The fork's glob override in a genuine three-way collision: baseline resolved
 # glob@11.0.0, upstream bumped it to 13.0.7, the fork's glob@>=9 pin forces
 # 14.0.3.  The packages and snapshots entries for glob collide on all three
@@ -13461,3 +13614,369 @@ def test_handoff_r2_pinned_read_keeps_upstreams_request_budget(tmp_path):
     read = read[:read.index("\n\ndef read_public_receipt(")]
     assert "conn = _connection(url, timeout=_effective_timeout(60.0))" in read
     assert "conn = _connection(url, timeout=60.0)" not in read
+
+
+def test_catalog_ensure_sorted_installed_is_resorted_after_rename(tmp_path):
+    rel = "tests/nastech_cli/test_default_plugins_ensure.py"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        'assert sorted(name for _, name in calls) == ["nastech-security", "langfuse"]\n',
+        encoding="utf-8",
+    )
+    assert _reconcile_catalog_ensure_sorted_installed(str(tmp_path)) == 1
+    assert path.read_text(encoding="utf-8") == (
+        'assert sorted(name for _, name in calls) == ["langfuse", "nastech-security"]\n'
+    )
+    assert _reconcile_catalog_ensure_sorted_installed(str(tmp_path)) == 0
+
+
+def test_browser_log_redaction_keys_are_rebranded(tmp_path):
+    rel = "apps/desktop/src/lib/browser-client-log-redaction.ts"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "const names = new Set([\n"
+        "  'hermessession',\n"
+        "  'hermesdashboardsessiontoken',\n"
+        "  'xhermessessiontoken',\n"
+        "])\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_browser_log_redaction_keys(str(tmp_path)) == 1
+    text = path.read_text(encoding="utf-8")
+    assert "'nastechsession'" in text
+    assert "'nastechdashboardsessiontoken'" in text
+    assert "'xnastechsessiontoken'" in text
+    assert "hermes" not in text
+    assert _reconcile_browser_log_redaction_keys(str(tmp_path)) == 0
+
+
+def test_shared_named_export_blocks_are_resorted_after_rename():
+    text = (
+        "export { NASTECH_CLOUD_MANAGED, isNastechCloudUrl } from './nastech-cloud'\n"
+        "export {\n"
+        "  BROWSER_NATIVE_DIAL,\n"
+        "  buildNastechWebSocketUrl,\n"
+        "  type GatewayAuthMode,\n"
+        "  type NastechWebSocketUrlOptions,\n"
+        "  isGatewayReauthRequired,\n"
+        "  normalizeBasePath,\n"
+        "} from './websocket-url'\n"
+        "export { gamma, alpha } from './unbranded'\n"
+    )
+    updated = _sort_brand_named_export_blocks(text)
+    assert "export { isNastechCloudUrl, NASTECH_CLOUD_MANAGED }" in updated
+    assert updated.index("isGatewayReauthRequired") < updated.index("type NastechWebSocketUrlOptions")
+    # Blocks without a branded name are not this rule's business.
+    assert "export { gamma, alpha } from './unbranded'" in updated
+    assert _sort_brand_named_export_blocks(updated) == updated
+
+
+def test_ui_tui_import_blocks_are_resorted_after_rename():
+    text = (
+        "import { tmpdir } from 'node:os'\n"
+        "import { join } from 'node:path'\n"
+        "\n"
+        "import {\n"
+        "  renderSync,\n"
+        "  Text,\n"
+        "} from '@nastech/ink'\n"
+        "import { useStore } from '@nanostores/react'\n"
+        "import { useEffect } from 'react'\n"
+        "\n"
+        "import { t } from '../i18n/runtime.js'\n"
+    )
+    updated = _sort_brand_import_statements(text)
+    lines = updated.splitlines()
+    assert lines.index("import { useStore } from '@nanostores/react'") == 3
+    # Multi-line statements travel whole, groups stay separated by the blank line.
+    assert "} from '@nastech/ink'" in updated
+    assert updated.index("'react'") > updated.index("'@nastech/ink'")
+    assert updated.index("../i18n/runtime.js") > updated.index("'react'")
+    assert _sort_brand_import_statements(updated) == updated
+
+
+def test_floating_promise_sites_are_voided(tmp_path):
+    sites = {
+        "web/src/lib/use-learn-handoff.ts": "    getController().enqueue(seed);\n",
+        "web/src/pages/McpPage.tsx": "    loadServers().finally(() => setLoading(false));\n",
+        "web/src/pages/SkillsPage.tsx": "    navigate(target, { state: learnState });\n",
+        "ui-tui/src/__tests__/inkPluginCardReconnect.test.tsx": "    lifecycle.resumeById('s')\n",
+        "ui-tui/src/__tests__/submitExactRegistryName.test.tsx": "      submission.submit(text)\n",
+        "ui-tui/src/app/slash/commands/display.ts": (
+            "      ctx.gateway.rpc<ConfigSetResponse>('config.set', { key: 'indicator', value }).then(\n"
+        ),
+        "web/src/pages/ChatPage.tsx": (
+            "    },\n"
+            "  }, [\n"
+            "    hasActivated, channel, clearReconnectTimer, learnHandoff,\n"
+            "  ]);\n"
+        ),
+    }
+    for rel, content in sites.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    changed = _reconcile_floating_promise_sites(str(tmp_path))
+    assert set(changed) == set(sites)
+    for rel in sites:
+        assert "void " in (tmp_path / rel).read_text(encoding="utf-8") or "eslint-disable" in (
+            tmp_path / rel
+        ).read_text(encoding="utf-8"), rel
+    chat = (tmp_path / "web/src/pages/ChatPage.tsx").read_text(encoding="utf-8")
+    assert "    // eslint-disable-next-line react-hooks/exhaustive-deps\n  }, [" in chat
+    assert _reconcile_floating_promise_sites(str(tmp_path)) == []
+
+
+def test_pm_wire_write_resilience_is_restored(tmp_path):
+    worker = tmp_path / "pm" / "worker.py"
+    client = tmp_path / "pm" / "client.py"
+    worker.parent.mkdir(parents=True)
+    worker.write_text(
+        "import json\n"
+        "\n"
+        "def _serve(request, receive, wire, pause):\n"
+        "    def send(data):\n"
+        '        wire.write(json.dumps({"id": request["id"], **data}) + "\\n")\n',
+        encoding="utf-8",
+    )
+    client.write_text(
+        "import json\n"
+        "\n"
+        "def _exchange(process, message, *, callbacks, pause_event):\n"
+        "    def send(data):\n"
+        '            writer.write(json.dumps({"id": request_id, "cancel": cancelled, **data}) + "\\n")\n'
+        "            writer.flush()\n",
+        encoding="utf-8",
+    )
+    changed = _reconcile_pm_wire_write_resilience(str(tmp_path))
+    assert set(changed) == {"pm/worker.py", "pm/client.py"}
+    worker_text = worker.read_text(encoding="utf-8")
+    client_text = client.read_text(encoding="utf-8")
+    assert "def _write_json_line" in worker_text
+    assert "    import os\n" in worker_text
+    assert "PM worker wire write failed" in worker_text
+    assert "_write_json_line(wire.fileno(), message)" in worker_text
+    assert "PM client wire write failed" in client_text
+    assert "_write_json_line(writer.fileno(), message)" in client_text
+    compile(worker_text, str(worker), "exec")
+    compile(client_text, str(client), "exec")
+    assert _reconcile_pm_wire_write_resilience(str(tmp_path)) == []
+
+
+def test_ci_budgets_js_legs_are_added(tmp_path):
+    path = tmp_path / "scripts" / "ci" / "ci_budgets.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '{\n  "budgets": [\n'
+        '    { "pattern": "JS & TS checks (*/*)", "max_s": 270 },\n'
+        '    { "pattern": "Catalog tests", "max_s": 430 }\n'
+        "  ]\n}\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_ci_budgets_js_legs(str(tmp_path)) == ["scripts/ci/ci_budgets.json"]
+    text = path.read_text(encoding="utf-8")
+    assert '"JS & TS checks (workspace)"' in text
+    assert '"JS & TS checks (ui-*)"' in text
+    assert _reconcile_ci_budgets_js_legs(str(tmp_path)) == []
+
+
+def test_js_check_skip_is_contained_at_both_spawns(tmp_path):
+    test_rel = "tests-js/run-workspace-checks.test.mjs"
+    script_rel = ".github/scripts/run-workspace-checks.mjs"
+    test_path = tmp_path / test_rel
+    script_path = tmp_path / script_rel
+    test_path.parent.mkdir(parents=True)
+    script_path.parent.mkdir(parents=True)
+    test_path.write_text(
+        "const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'GITHUB_ACTIONS'))\n",
+        encoding="utf-8",
+    )
+    script_path.write_text(
+        "    const child = spawn(PNPM, ['--dir', unit.pkg, 'run', unit.script, ...unit.args], {\n"
+        "      // Buffer, and do not inherit. Children that share one stdout\n"
+        "      // interleave their lines, and a failure is then hard to read.\n"
+        "      stdio: ['ignore', 'pipe', 'pipe'],\n"
+        "      shell: process.platform === 'win32',\n"
+        "    })\n",
+        encoding="utf-8",
+    )
+    changed = _reconcile_js_check_skip_containment(str(tmp_path))
+    assert set(changed) == {test_rel, script_rel}
+    assert "name !== 'JS_CHECK_SKIP'" in test_path.read_text(encoding="utf-8")
+    script_text = script_path.read_text(encoding="utf-8")
+    assert "delete env.JS_CHECK_SKIP" in script_text
+    assert "      env,\n" in script_text
+    assert _reconcile_js_check_skip_containment(str(tmp_path)) == []
+
+
+def test_desktop_workflow_canary_tags_are_modernized(tmp_path):
+    rel = ".github/workflows/desktop-bundled-release.yml"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "        description: 'Release tag to bundle (vX.Y.Z or vX.Y.Z+canary.YYYYMMDDTHHMMSSZ). Must exist on the repo.'\n"
+        '            \'\') [[ "$TAG" == *+canary.* ]] || { echo \'Use Stable Release for stable tags\' >&2; exit 1; } ;;\n'
+        "            v[0-9]*.[0-9]*.[0-9]*+canary.20[0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z)\n"
+        '              echo "::error::\'$TAG\' is not a release tag (vX.Y.Z or vX.Y.Z+canary.YYYYMMDDTHHMMSSZ)"\n'
+        "            *+canary.*)\n"
+        '          instant = dt.datetime.strptime(sys.argv[1].split("+canary.", 1)[1], "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.UTC)\n'
+        '          if ($env:NASTECH_PAYLOAD_TAG -notlike "*+canary.*") {\n'
+        '          [[ "$NASTECH_PAYLOAD_TAG" == *+canary.* ]]\n'
+        "      && contains(inputs.tag, '+canary.')\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_desktop_workflow_canary_tags(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "+canary" not in text
+    assert '[[ "$TAG" == canary.* ]]' in text
+    assert "canary.20[0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-v[0-9]*" in text
+    assert 'split(".", 1)[1].split("-", 1)[0]' in text
+    assert '-notlike "canary.*"' in text
+    assert "startsWith(inputs.tag, 'canary.')" in text
+    assert _reconcile_desktop_workflow_canary_tags(str(tmp_path)) == []
+
+
+def test_desktop_smoke_controller_ref_is_guarded(tmp_path):
+    rel = ".github/workflows/desktop-bundle-smoke.yml"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha "
+        "|| inputs.channel-build != '' && inputs.controller-sha || inputs.sha }}\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_desktop_smoke_controller_ref(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "(inputs.channel-build != '' || startsWith(inputs.tag, 'commit.')) && inputs.controller-sha" in text
+    assert _reconcile_desktop_smoke_controller_ref(str(tmp_path)) == []
+
+
+def test_desktop_workflow_notary_preflight_follows_key_write(tmp_path):
+    rel = ".github/workflows/desktop-bundled-release.yml"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    anchor = (
+        "          printf '%s\\n' \"$APPLE_API_KEY_P8\" > \"$RUNNER_TEMP/apple-api-key.p8\"\n"
+        '          echo "APPLE_API_KEY=$RUNNER_TEMP/apple-api-key.p8" >> "$GITHUB_ENV"\n'
+    )
+    path.write_text(
+        "      - name: Write App Store Connect key for notarytool\n"
+        + anchor
+        + "\n"
+        "      - name: Select Xcode 26 for the macOS 26 layered icon\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_desktop_workflow_notary_preflight(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert anchor + "\n      - name: Verify App Store Connect credentials for notarytool\n" in text
+    assert "check_macos_notary_auth" in text
+    assert "APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}" in text
+    assert "APPLE_API_KEY:" not in text.split("Verify App Store Connect")[1].split("run:")[0]
+    assert _reconcile_desktop_workflow_notary_preflight(str(tmp_path)) == []
+
+
+def test_pnpm_lock_final_sync_repairs_the_replayed_lock(tmp_path):
+    """After the replay, the lock is re-derived from the final manifests.
+
+    The dst lock below is the fork's lock (eslint root records, fork
+    override values) sitting under branded manifests, with the workspace
+    file already replay-merged (fork pins present, upstream values for
+    the rest).  The final sync must return oxlint root records, the
+    workspace's override values with the pins in lockfile style, and the
+    branded package records the fork lock lacks.
+    """
+    import yaml
+
+    dst = tmp_path / "candidate"
+    upstream = tmp_path / "upstream"
+    desktop = dst / "apps" / "desktop"
+    desktop.mkdir(parents=True)
+    upstream.mkdir(parents=True)
+    (dst / "package.json").write_text(json.dumps({
+        "devDependencies": {"oxlint": "1.94.0", "typescript": "5.9.3"},
+    }))
+    (desktop / "package.json").write_text(json.dumps({
+        "dependencies": {"@playwright/test": "1.65.0"},
+    }))
+    (dst / "pnpm-workspace.yaml").write_text(
+        "overrides:\n"
+        "  lodash: 4.17.21\n"
+        "  dompurify: 3.5.0\n"
+        "  'glob@>=9': 14.0.3\n"
+        "  'minimatch@>=7': 11.0.4\n",
+        encoding="utf-8",
+    )
+    (dst / "pnpm-lock.yaml").write_text(_LOCK_ROOT_FORK, encoding="utf-8")
+    (upstream / "pnpm-lock.yaml").write_text(_LOCK_ROOT_UPSTREAM, encoding="utf-8")
+
+    changed = _reconcile_pnpm_lock_final_sync(
+        str(dst), str(upstream), BrandingRules())
+    assert changed == ["pnpm-lock.yaml"]
+    text = (dst / "pnpm-lock.yaml").read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
+    assert set(doc["importers"]["."]["devDependencies"]) == {"oxlint", "typescript"}
+    assert doc["overrides"]["dompurify"] == "3.5.0"
+    assert doc["overrides"]["glob@>=9"] == "14.0.3"
+    assert "  glob@>=9: 14.0.3" in text
+    assert "oxlint@1.94.0" in doc["packages"]
+    assert "glob@14.0.3" in doc["packages"]
+    # Idempotent on its own output.
+    assert _reconcile_pnpm_lock_final_sync(
+        str(dst), str(upstream), BrandingRules()) == []
+
+
+def test_pnpm_lock_sync_judges_entries_by_the_override_effective_specifier(tmp_path):
+    """An exact-name workspace override IS the recorded specifier.
+
+    The branded manifest declares dompurify 3.5.0; the final workspace
+    overrides it to the fork's 3.4.17.  pnpm records 3.4.17 in the lock,
+    so a fork entry carrying 3.4.17 is already coherent and must be kept,
+    while a branded 3.5.0 entry must be rewritten to the effective value
+    (its package record for 3.4.17 already rides along in the merge).
+    """
+    import yaml
+
+    desktop = tmp_path / "apps" / "desktop"
+    desktop.mkdir(parents=True)
+    (desktop / "package.json").write_text(json.dumps({
+        "dependencies": {"dompurify": "3.5.0"},
+    }))
+    (tmp_path / "pnpm-workspace.yaml").write_text(
+        "overrides:\n  dompurify: 3.4.17\n", encoding="utf-8")
+
+    def lock_with(specifier, version, package_version):
+        return (
+            "lockfileVersion: '9.0'\n\n"
+            "importers:\n"
+            "  apps/desktop:\n"
+            "    dependencies:\n"
+            "      dompurify:\n"
+            f"        specifier: {specifier}\n"
+            f"        version: {version}\n"
+            "\n"
+            "packages:\n\n"
+            f"  dompurify@{package_version}:\n"
+            "    resolution: {integrity: sha512-x}\n"
+            "\n"
+            "snapshots:\n\n"
+            f"  dompurify@{package_version}:\n"
+        )
+
+    ours = lock_with("3.5.0", "3.5.0", "3.5.0")
+
+    kept = _sync_lockfile_importers_to_manifests(
+        str(tmp_path), lock_with("3.4.17", "3.4.17", "3.4.17"), ours)
+    assert kept is not None
+    assert "specifier: 3.4.17" in kept
+    assert yaml.safe_load(kept)["overrides"] == {"dompurify": "3.4.17"}
+
+    rewritten_merged = lock_with("3.5.0", "3.5.0", "3.4.17")
+    rewritten = _sync_lockfile_importers_to_manifests(
+        str(tmp_path), rewritten_merged, ours)
+    assert rewritten is not None
+    doc = yaml.safe_load(rewritten)
+    entry = doc["importers"]["apps/desktop"]["dependencies"]["dompurify"]
+    assert entry == {"specifier": "3.4.17", "version": "3.4.17"}
+    assert "dompurify@3.4.17" in doc["packages"]
