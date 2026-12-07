@@ -269,6 +269,7 @@ from hundredways.updates import (
     DesktopReleaseLegAnchorError,
     _BUNDLED_LEG_MARKERS,
     _BUNDLED_WORKFLOW_EDITS,
+    _BUNDLED_MOVED_LEG_EDITS,
     _BUNDLED_WORKFLOW_REL,
     _BUNDLED_UNSIGNED_LEGS_OLD_3,
     _BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED,
@@ -288,6 +289,7 @@ from hundredways.updates import (
     _HANDOFF_ADMISSION_STALE_BLOCK,
     _HANDOFF_BUNDLED_WORKFLOW_NEW_8,
     _reconcile_handoff_admission_origin_final,
+    _reconcile_validate_installed_ld_paths,
     ChannelStoreSeamAnchorError,
     _CHANNEL_SEAM_CANARY_WORKFLOW_REL,
     _CHANNEL_SEAM_RELEASES_REL,
@@ -1332,8 +1334,8 @@ def test_desktop_release_leg_guards_apply_the_ruamel_wrapped_macos_recorder(tmp_
     path = candidate.joinpath(*_BUNDLED_WORKFLOW_REL.split("/"))
     path.parent.mkdir(parents=True, exist_ok=True)
     text = BUNDLED_TIP_WORKFLOW.read_text(encoding="utf-8")
-    assert text.count(_BUNDLED_UNSIGNED_LEGS_OLD_3) == 1
-    text = text.replace(_BUNDLED_UNSIGNED_LEGS_OLD_3, _BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED, 1)
+    # Upstream's current tip already ships the ruamel-wrapped recorder shape.
+    assert text.count(_BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED) == 1
     path.write_text(text, encoding="utf-8")
 
     assert _reconcile_desktop_release_leg_guards(str(candidate)) == [_BUNDLED_WORKFLOW_REL]
@@ -1358,8 +1360,8 @@ def test_desktop_release_leg_guards_ignore_a_tree_without_the_workflow(tmp_path)
     assert _reconcile_desktop_release_leg_guards(str(tmp_path / "absent")) == []
 
 
-# Upstream's release workflow as the sync actually sees it -- the branded bytes at 71736c9f32,
-# upstream's tip when the handoff plane was derived.  The tree the tests above build from
+# Upstream's release workflow as the sync actually sees it -- the branded bytes at
+# fd383f049397, upstream's tip when the handoff table was last re-derived.  The tree the tests above build from
 # ``_BUNDLED_WORKFLOW_EDITS`` is self-consistent by construction: it proves the table applies,
 # never that the table names bytes upstream still ships, which is how a retired leg could sit
 # in it unnoticed.  These two read the real file.
@@ -1372,9 +1374,13 @@ def test_every_release_leg_anchor_names_bytes_upstream_still_ships():
     text = BUNDLED_TIP_WORKFLOW.read_text(encoding="utf-8")
 
     for old, new in _BUNDLED_WORKFLOW_EDITS:
+        # A moved layout stands in for its primary anchor: exactly one variant
+        # of the pair ships in upstream's current file.
+        variants = ((old, new),) + _BUNDLED_MOVED_LEG_EDITS.get(old, ())
+        hits = [(before, after) for before, after in variants if text.count(before) == 1]
         head = old.strip().splitlines()[0][:60]
-        assert text.count(old) == 1, f"anchor is absent or ambiguous in upstream's file: {head}"
-        assert new not in text, f"the fork's replacement is already upstream's text: {head}"
+        assert len(hits) == 1, f"anchor is absent or ambiguous in upstream's file: {head}"
+        assert hits[0][1] not in text, f"the fork's replacement is already upstream's text: {head}"
 
 
 def test_the_release_leg_guards_land_on_upstreams_real_workflow(tmp_path):
@@ -13558,6 +13564,84 @@ def test_payload_collision_keeps_the_branded_upstream_payload(tmp_path):
     assert text == upstream
     assert "core.autocrlf=false" in text and "nastech-archive-" in text
     assert "--fork-only" not in text
+
+
+def test_r2_multipart_collision_keeps_the_branded_upstream_download(tmp_path):
+    """The fork's pre-rewrite multipart copy must not drop upstream's slot-pool download."""
+    rel = "scripts/releases/r2_multipart.py"
+    base = (
+        "DOWNLOAD_PART_SIZE = 8 * 1024 * 1024\n\n\n"
+        "def download_file():\n    return 'old'\n"
+    )
+    upstream = (
+        "DOWNLOAD_PART_SIZE = 16 * 1024 * 1024\n\n\n"
+        "def _fetch_chunk_zero():\n    return 'chunk0'\n\n\n"
+        "def download_file():\n    return _fetch_chunk_zero()\n"
+    )
+    fork = (
+        "DOWNLOAD_PART_SIZE = 8 * 1024 * 1024\n\n\n"
+        "def download_file():\n    return 'fork-stale-download'\n"
+    )
+    assert _merge_fork_edits(base, upstream, fork)[1] is True
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+    reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
+    text = (Path(dst) / rel).read_text()
+    assert text == upstream
+    assert "fork-stale-download" not in text
+
+
+def test_validate_installed_collision_keeps_branded_and_reapplies_ld_paths(tmp_path):
+    """Upstream's build_validation_env wins; the fork's two LD entries ride again after it."""
+    rel = "scripts/termux/validate_installed.py"
+    base = (
+        "def main():\n"
+        "    env = {\n"
+        '        "LD_LIBRARY_PATH": ":".join((\n'
+        '            str(root / "tools/node" / prefix.relative_to("/") / "lib"),\n'
+        '            str(root / "runtime-libs/lib"),\n'
+        "        )),\n"
+        "    }\n"
+    )
+    upstream = (
+        "def proof_home_dir():\n    pass\n\n\n"
+        "def _wait_processes_gone():\n    pass\n\n\n"
+        "def build_validation_env(prefix, root, home):\n"
+        "    return {\n"
+        '        "LD_LIBRARY_PATH": ":".join((\n'
+        '            str(root / "tools/node" / prefix.relative_to("/") / "lib"),\n'
+        '            str(root / "tools/ffmpeg" / prefix.relative_to("/") / "lib"),\n'
+        '            str(root / "runtime-libs/lib"),\n'
+        "        )),\n"
+        "    }\n"
+    )
+    fork = (
+        "def main():\n"
+        "    env = {\n"
+        '        "LD_LIBRARY_PATH": ":".join((\n'
+        '            str(root / "tools/python" / prefix.relative_to("/") / "lib"),\n'
+        '            str(root / "tools/node" / prefix.relative_to("/") / "lib"),\n'
+        '            str(root / "runtime-libs/lib"), str(prefix / "lib"),\n'
+        "        )),\n"
+        "    }\n"
+    )
+    assert _merge_fork_edits(base, upstream, fork)[1] is True
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+    reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
+    text = (Path(dst) / rel).read_text()
+    assert "def build_validation_env" in text and "def proof_home_dir" in text
+    assert 'str(root / "tools/python" / prefix.relative_to("/") / "lib")' in text
+    assert 'str(root / "runtime-libs/lib"), str(prefix / "lib"),' in text
+    assert _reconcile_validate_installed_ld_paths(dst) == []
+
+
+def test_validate_installed_ld_paths_fail_closed_without_either_shape(tmp_path):
+    """No upstream block and no fork entries: refuse instead of shipping the proof env."""
+    rel = "scripts/termux/validate_installed.py"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text("def main():\n    pass\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="LD_LIBRARY_PATH"):
+        _reconcile_validate_installed_ld_paths(str(tmp_path))
 
 
 def _marker_collision_text(timeout, extra=""):
