@@ -95,6 +95,7 @@ from hundredways.updates import (
     _reconcile_floating_promise_sites,
     _reconcile_js_check_skip_containment,
     _reconcile_pm_wire_write_resilience,
+    _reconcile_pnpm_lock_final_sync,
     _reconcile_shared_named_export_order,
     _reconcile_ui_tui_import_order,
     _sort_brand_import_statements,
@@ -13874,3 +13875,108 @@ def test_desktop_workflow_notary_preflight_follows_key_write(tmp_path):
     assert "APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}" in text
     assert "APPLE_API_KEY:" not in text.split("Verify App Store Connect")[1].split("run:")[0]
     assert _reconcile_desktop_workflow_notary_preflight(str(tmp_path)) == []
+
+
+def test_pnpm_lock_final_sync_repairs_the_replayed_lock(tmp_path):
+    """After the replay, the lock is re-derived from the final manifests.
+
+    The dst lock below is the fork's lock (eslint root records, fork
+    override values) sitting under branded manifests, with the workspace
+    file already replay-merged (fork pins present, upstream values for
+    the rest).  The final sync must return oxlint root records, the
+    workspace's override values with the pins in lockfile style, and the
+    branded package records the fork lock lacks.
+    """
+    import yaml
+
+    dst = tmp_path / "candidate"
+    upstream = tmp_path / "upstream"
+    desktop = dst / "apps" / "desktop"
+    desktop.mkdir(parents=True)
+    upstream.mkdir(parents=True)
+    (dst / "package.json").write_text(json.dumps({
+        "devDependencies": {"oxlint": "1.94.0", "typescript": "5.9.3"},
+    }))
+    (desktop / "package.json").write_text(json.dumps({
+        "dependencies": {"@playwright/test": "1.65.0"},
+    }))
+    (dst / "pnpm-workspace.yaml").write_text(
+        "overrides:\n"
+        "  lodash: 4.17.21\n"
+        "  dompurify: 3.5.0\n"
+        "  'glob@>=9': 14.0.3\n"
+        "  'minimatch@>=7': 11.0.4\n",
+        encoding="utf-8",
+    )
+    (dst / "pnpm-lock.yaml").write_text(_LOCK_ROOT_FORK, encoding="utf-8")
+    (upstream / "pnpm-lock.yaml").write_text(_LOCK_ROOT_UPSTREAM, encoding="utf-8")
+
+    changed = _reconcile_pnpm_lock_final_sync(
+        str(dst), str(upstream), BrandingRules())
+    assert changed == ["pnpm-lock.yaml"]
+    text = (dst / "pnpm-lock.yaml").read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
+    assert set(doc["importers"]["."]["devDependencies"]) == {"oxlint", "typescript"}
+    assert doc["overrides"]["dompurify"] == "3.5.0"
+    assert doc["overrides"]["glob@>=9"] == "14.0.3"
+    assert "  glob@>=9: 14.0.3" in text
+    assert "oxlint@1.94.0" in doc["packages"]
+    assert "glob@14.0.3" in doc["packages"]
+    # Idempotent on its own output.
+    assert _reconcile_pnpm_lock_final_sync(
+        str(dst), str(upstream), BrandingRules()) == []
+
+
+def test_pnpm_lock_sync_judges_entries_by_the_override_effective_specifier(tmp_path):
+    """An exact-name workspace override IS the recorded specifier.
+
+    The branded manifest declares dompurify 3.5.0; the final workspace
+    overrides it to the fork's 3.4.17.  pnpm records 3.4.17 in the lock,
+    so a fork entry carrying 3.4.17 is already coherent and must be kept,
+    while a branded 3.5.0 entry must be rewritten to the effective value
+    (its package record for 3.4.17 already rides along in the merge).
+    """
+    import yaml
+
+    desktop = tmp_path / "apps" / "desktop"
+    desktop.mkdir(parents=True)
+    (desktop / "package.json").write_text(json.dumps({
+        "dependencies": {"dompurify": "3.5.0"},
+    }))
+    (tmp_path / "pnpm-workspace.yaml").write_text(
+        "overrides:\n  dompurify: 3.4.17\n", encoding="utf-8")
+
+    def lock_with(specifier, version, package_version):
+        return (
+            "lockfileVersion: '9.0'\n\n"
+            "importers:\n"
+            "  apps/desktop:\n"
+            "    dependencies:\n"
+            "      dompurify:\n"
+            f"        specifier: {specifier}\n"
+            f"        version: {version}\n"
+            "\n"
+            "packages:\n\n"
+            f"  dompurify@{package_version}:\n"
+            "    resolution: {integrity: sha512-x}\n"
+            "\n"
+            "snapshots:\n\n"
+            f"  dompurify@{package_version}:\n"
+        )
+
+    ours = lock_with("3.5.0", "3.5.0", "3.5.0")
+
+    kept = _sync_lockfile_importers_to_manifests(
+        str(tmp_path), lock_with("3.4.17", "3.4.17", "3.4.17"), ours)
+    assert kept is not None
+    assert "specifier: 3.4.17" in kept
+    assert yaml.safe_load(kept)["overrides"] == {"dompurify": "3.4.17"}
+
+    rewritten_merged = lock_with("3.5.0", "3.5.0", "3.4.17")
+    rewritten = _sync_lockfile_importers_to_manifests(
+        str(tmp_path), rewritten_merged, ours)
+    assert rewritten is not None
+    doc = yaml.safe_load(rewritten)
+    entry = doc["importers"]["apps/desktop"]["dependencies"]["dompurify"]
+    assert entry == {"specifier": "3.4.17", "version": "3.4.17"}
+    assert "dompurify@3.4.17" in doc["packages"]

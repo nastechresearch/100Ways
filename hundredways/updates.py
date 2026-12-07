@@ -12282,11 +12282,13 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     --frozen-lockfile`` then refuses the lock outright.  Rebuild every
     importer from the candidate manifests: entries the manifest does not
     declare are dropped, declared entries the merge lost are restored from
-    the branded side, and package/snapshot records those entries reference
-    are restored the same way.  Every other section (the fork's override
-    pins included) is left byte-for-byte.  ``None`` means the lock could not
-    be judged (missing manifest, unrecognized shape, or a declared entry
-    neither side carries) and the caller must fail closed.
+    the branded side, specifiers are judged after exact-name workspace
+    overrides are applied (the values pnpm actually records), and
+    package/snapshot records those entries reference are restored the
+    same way.  Every other section is left byte-for-byte.  ``None`` means
+    the lock could not be judged (missing manifest, unrecognized shape,
+    or a declared entry neither side can supply at the effective
+    specifier) and the caller must fail closed.
     """
     merged_lines = merged.splitlines(keepends=True)
     ours_lines = ours.splitlines(keepends=True)
@@ -12321,6 +12323,97 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
                 key: (group, block) for group, entries in parsed for key, block in entries
             }
 
+    # Overrides authority, parsed once: pnpm records an exact-name
+    # workspace override AS the importer specifier for that dep, so entries
+    # are judged against the override-applied value, not the raw manifest
+    # range.  Range/parent keys do not rewrite a recorded specifier.
+    exact_overrides: dict[str, str] = {}
+    declared_overrides: list[tuple[str, str, str]] | None = None
+    overrides_parse_failed = False
+    workspace_path = os.path.join(dst, "pnpm-workspace.yaml")
+    if os.path.isfile(workspace_path):
+        try:
+            with open(workspace_path, encoding="utf-8") as fh:
+                workspace_lines = fh.read().splitlines(keepends=True)
+        except OSError:
+            overrides_parse_failed = True
+        else:
+            workspace_spans = _lockfile_top_level_spans(workspace_lines)
+            declared_overrides = []
+            if "overrides" in workspace_spans:
+                w_start, w_end = workspace_spans["overrides"]
+                for line in workspace_lines[w_start + 1:w_end]:
+                    entry = re.match(r"^  ('(?:[^']|'')*'|[^:\s][^:]*):\s*(\S.*?)\s*$", line.rstrip("\n"))
+                    if entry is None:
+                        if line.strip():
+                            overrides_parse_failed = True
+                            break
+                        continue
+                    override_key = entry.group(1)
+                    if override_key.startswith("'"):
+                        override_key = override_key[1:-1].replace("''", "'")
+                    declared_overrides.append((override_key, entry.group(2), line))
+    else:
+        try:
+            with open(os.path.join(dst, "package.json"), encoding="utf-8") as fh:
+                root_manifest = json.load(fh)
+        except (OSError, ValueError):
+            root_manifest = {}
+        manifest_overrides = (root_manifest.get("pnpm") or {}).get("overrides")
+        if isinstance(manifest_overrides, dict):
+            declared_overrides = [
+                (str(key), str(value), f"  {key}: {value}\n")
+                for key, value in manifest_overrides.items()
+            ]
+    if declared_overrides:
+        for override_key, override_value, _line in declared_overrides:
+            if re.fullmatch(r"@[^/\s]+/[^@\s>]+|[^@\s>]+", override_key):
+                exact_overrides[override_key] = override_value.strip().strip("'\"")
+
+    def _entry_specifier(block: list[str]) -> str | None:
+        spec_match = re.search(r"^\s+specifier:\s*(.*?)\s*$", "".join(block), re.M)
+        if spec_match is None:
+            return None
+        specifier = spec_match.group(1)
+        if len(specifier) >= 2 and specifier[0] == specifier[-1] and specifier[0] in "'\"":
+            specifier = specifier[1:-1]
+        return specifier
+
+    def _rewrite_entry(block: list[str], effective: str) -> list[str]:
+        rewritten: list[str] = []
+        for line in block:
+            if re.match(r"^\s+specifier:", line):
+                indent = line[:len(line) - len(line.lstrip(" "))]
+                rewritten.append(f"{indent}specifier: {effective}\n")
+            elif re.match(r"^\s+version:", line):
+                indent = line[:len(line) - len(line.lstrip(" "))]
+                value_match = re.search(r"^\s+version:\s*'?([^'\s]+)'?\s*$", line.rstrip("\n"))
+                suffix = ""
+                if value_match is not None:
+                    old = value_match.group(1)
+                    old_core = old.split("(", 1)[0]
+                    if old.startswith(old_core):
+                        suffix = old[len(old_core):]
+                rewritten.append(f"{indent}version: {effective}{suffix}\n")
+            else:
+                rewritten.append(line)
+        return rewritten
+
+    def _fit_entry(
+        specifiers_map: dict[str, str], key: str, block: list[str],
+        available_block: list[str] | None,
+    ) -> list[str] | None:
+        effective = exact_overrides.get(key, specifiers_map.get(key))
+        if _entry_specifier(block) == effective:
+            return block
+        if available_block is None:
+            return None
+        if _entry_specifier(available_block) == effective:
+            return available_block
+        if effective and re.fullmatch(r"\d+\.\d+\.\d+", effective):
+            return _rewrite_entry(available_block, effective)
+        return None
+
     referenced: list[tuple[str, str]] = []
     rebuilt: list[str] = ["importers:\n"]
     for name, segment in importer_segments(merged_lines, merged_spans["importers"]):
@@ -12345,21 +12438,19 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
                 if key not in declared and key not in specifiers:
                     continue
                 # A fork entry can carry a specifier the candidate manifest
-                # no longer declares (upstream bumped it after the fork's
-                # lock snapshot): a frozen install refuses the mismatch
-                # even though the name is declared.  Take the branded
-                # entry for that name instead; absent there, fail closed.
-                block_text = "".join(block)
-                spec_match = re.search(r"^\s+specifier:\s*(.*?)\s*$", block_text, re.M)
-                entry_specifier = spec_match.group(1) if spec_match else None
-                if entry_specifier is not None:
-                    if len(entry_specifier) >= 2 and entry_specifier[0] == entry_specifier[-1] and entry_specifier[0] in "'\"":
-                        entry_specifier = entry_specifier[1:-1]
-                    if entry_specifier != specifiers.get(key):
-                        found = available.get(key)
-                        if found is None:
-                            return None
-                        block = found[1]
+                # (as overridden) no longer declares: a frozen install
+                # refuses the mismatch even though the name is declared.
+                # Take the branded entry for that name instead -- rewritten
+                # to the effective specifier when neither side carries it
+                # -- and fail closed when no side can supply it.
+                available_entry = available.get(key)
+                fitted = _fit_entry(
+                    specifiers, key, block,
+                    available_entry[1] if available_entry else None,
+                )
+                if fitted is None:
+                    return None
+                block = fitted
                 kept.append((key, block))
                 referenced.append((key, block))
             new_groups.append([group, kept])
@@ -12372,6 +12463,10 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
                 # rather than failing an otherwise coherent lock closed.
                 continue
             group, block = found
+            fitted = _fit_entry(specifiers, key, block, block)
+            if fitted is None:
+                return None
+            block = fitted
             for existing in new_groups:
                 if existing[0] == group:
                     existing[1].append((key, block))
@@ -12538,40 +12633,8 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     # even with coherent importers.  Rebuild the section from the candidate
     # workspace file, templating each key's lockfile rendering from the
     # branded side and rendering fork-pin keys in lockfile style.
-    workspace_path = os.path.join(dst, "pnpm-workspace.yaml")
-    declared_overrides: list[tuple[str, str, str]] | None = None
-    if os.path.isfile(workspace_path):
-        try:
-            with open(workspace_path, encoding="utf-8") as fh:
-                workspace_lines = fh.read().splitlines(keepends=True)
-        except OSError:
-            return None
-        workspace_spans = _lockfile_top_level_spans(workspace_lines)
-        declared_overrides = []
-        if "overrides" in workspace_spans:
-            w_start, w_end = workspace_spans["overrides"]
-            for line in workspace_lines[w_start + 1:w_end]:
-                entry = re.match(r"^  ('(?:[^']|'')*'|[^:\s][^:]*):\s*(\S.*?)\s*$", line.rstrip("\n"))
-                if entry is None:
-                    if line.strip():
-                        return None
-                    continue
-                key = entry.group(1)
-                if key.startswith("'"):
-                    key = key[1:-1].replace("''", "'")
-                declared_overrides.append((key, entry.group(2), line))
-    else:
-        try:
-            with open(os.path.join(dst, "package.json"), encoding="utf-8") as fh:
-                root_manifest = json.load(fh)
-        except (OSError, ValueError):
-            root_manifest = {}
-        manifest_overrides = (root_manifest.get("pnpm") or {}).get("overrides")
-        if isinstance(manifest_overrides, dict):
-            declared_overrides = [
-                (str(key), str(value), f"  {key}: {value}\n")
-                for key, value in manifest_overrides.items()
-            ]
+    if overrides_parse_failed:
+        return None
     if declared_overrides is None:
         return "".join(lines)
     spans = _lockfile_top_level_spans(lines)
@@ -12600,6 +12663,53 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     elif rendered:
         lines = ["overrides:\n", *rendered, "\n", *lines]
     return "".join(lines)
+
+
+def _reconcile_pnpm_lock_final_sync(
+    dst: str, upstream_src: str, rules: BrandingRules | None,
+) -> list[str]:
+    """Enforce lock/manifest coherence once, after the divergence replay.
+
+    The replay's own lock resolver judges overrides against the workspace
+    file as branded -- before the fork's workspace replay has merged the
+    fork pins into it -- so its pin check can fail closed on a lock that
+    would be coherent by the end of the replay, and the ordinary merge
+    then publishes fork root records under upstream manifests.  After the
+    replay every input is final: manifests are the branded ones, the
+    workspace carries the fork pins, and the lock is whatever path won.
+    Re-derive the lock from the candidate manifests one last time
+    (restoring branded entries/records the merge dropped), re-sort
+    importer keys, and refuse the candidate -- via the same fail-closed
+    collision error the replay raises -- when the lock still cannot be
+    made coherent, instead of publishing a lock no frozen install will
+    accept.
+    """
+    if not upstream_src:
+        return []
+    upstream_lock = os.path.join(upstream_src, _PNPM_LOCK_FILENAME)
+    lock_path = os.path.join(dst, _PNPM_LOCK_FILENAME)
+    if not os.path.isfile(upstream_lock) or not os.path.isfile(lock_path):
+        return []
+    rules = rules or BrandingRules()
+    try:
+        with open(upstream_lock, encoding="utf-8") as fh:
+            ours = rules.transform_text(fh.read())
+        with open(lock_path, encoding="utf-8") as fh:
+            merged = fh.read()
+    except OSError:
+        return []
+    synced = _sync_lockfile_importers_to_manifests(dst, merged, ours)
+    if synced is None:
+        raise ForkDivergenceMergeError(
+            "pnpm-lock.yaml cannot be synced to the candidate manifests "
+            "after the fork replay; refusing to publish an incoherent lock"
+        )
+    if synced == merged:
+        return []
+    with open(lock_path, "w", encoding="utf-8") as fh:
+        fh.write(synced)
+    _reconcile_pnpm_importer_key_order(dst)
+    return [_PNPM_LOCK_FILENAME]
 
 
 def _resolve_pnpm_lock_divergence(
@@ -14755,6 +14865,13 @@ def reconcile_tree(
         result.total += 1
         result.fixed.append(rel)
     for rel in _reconcile_desktop_workflow_notary_preflight(dst):
+        result.total += 1
+        result.fixed.append(rel)
+    # Lock coherence last among the post-replay normalizations: only now
+    # are the manifests and the workspace file (fork pins included) in
+    # their final merged state, so the lock can be re-derived from them
+    # no matter which merge path produced the replay's lock.
+    for rel in _reconcile_pnpm_lock_final_sync(dst, upstream_src, rules):
         result.total += 1
         result.fixed.append(rel)
     # Upstream's seed constant is dead code upstream -- a published head has
