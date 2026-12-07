@@ -7242,6 +7242,55 @@ def _reconcile_handoff_admission_origin_final(dst: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # The channel store seam (fork PRs #206 and #208)
 # ---------------------------------------------------------------------------
+_VALIDATE_INSTALLED_LD_OLD = '''\
+        "LD_LIBRARY_PATH": ":".join((
+            str(root / "tools/node" / prefix.relative_to("/") / "lib"),
+            str(root / "tools/ffmpeg" / prefix.relative_to("/") / "lib"),
+            str(root / "runtime-libs/lib"),
+        )),
+'''
+_VALIDATE_INSTALLED_LD_NEW = '''\
+        "LD_LIBRARY_PATH": ":".join((
+            str(root / "tools/python" / prefix.relative_to("/") / "lib"),
+            str(root / "tools/node" / prefix.relative_to("/") / "lib"),
+            str(root / "tools/ffmpeg" / prefix.relative_to("/") / "lib"),
+            str(root / "runtime-libs/lib"), str(prefix / "lib"),
+        )),
+'''
+_VALIDATE_INSTALLED_LD_MARKER = 'str(root / "tools/python" / prefix.relative_to("/") / "lib")'
+
+
+def _reconcile_validate_installed_ld_paths(dst: str) -> list[str]:
+    """Re-apply the fork's LD_LIBRARY_PATH entries to the installed-proof env.
+
+    The divergence replay takes the branded side for
+    ``scripts/termux/validate_installed.py`` (see
+    :data:`_UPSTREAM_AUTHORITATIVE_RELEASE_PLANE`), which drops the fork's two
+    Termux-layout entries: the payload python's library tree and the install
+    prefix's own ``lib``.  Without them the on-device proof launches the
+    installed binaries against system libraries instead of the payload's.
+    Guarded like the admission-origin normalization: idempotent, and a tree
+    carrying neither shape fails closed instead of shipping the proof env
+    unexamined.
+    """
+    rel = "scripts/termux/validate_installed.py"
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    if _VALIDATE_INSTALLED_LD_MARKER in text:
+        return []
+    if text.count(_VALIDATE_INSTALLED_LD_OLD) != 1:
+        raise ValueError(
+            f"{rel} carries neither the fork LD_LIBRARY_PATH entries nor the "
+            "upstream block they augment; re-derive the anchor from upstream's "
+            "current build_validation_env instead of dropping the entries.")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text.replace(_VALIDATE_INSTALLED_LD_OLD, _VALIDATE_INSTALLED_LD_NEW, 1))
+    return [rel]
+
+
 # The channel plane is where a published build becomes something an installed app can
 # update from: a build's immutable feeds, then the pointer and the record that name that
 # build as the channel's head.  Upstream writes both to Cloudflare R2 -- ``r2.put`` for the
@@ -11690,6 +11739,20 @@ _UPSTREAM_AUTHORITATIVE_RELEASE_PLANE: dict[str, tuple[str, ...]] = {
         "_live_protected_owner", "start_time_readable",
         "nastech-update-in-progress",
     ),
+    # The fork's r2_multipart is the pre-rewrite implementation; upstream's
+    # slot-pool download is the correctness fix (chunk-zero fetch, bounded
+    # workers, cancellation), and the fork's own grammar branch adopts it
+    # wholesale.  The fork side holds no local fix to keep.
+    "scripts/releases/r2_multipart.py": (
+        "DOWNLOAD_PART_SIZE", "def _fetch_chunk_zero", "def download_file",
+    ),
+    # Upstream rebuilt the installed-proof env into build_validation_env with
+    # process-tree teardown helpers; the fork's only non-brand divergence is
+    # two LD_LIBRARY_PATH entries, re-applied after the replay by
+    # _reconcile_validate_installed_ld_paths.
+    "scripts/termux/validate_installed.py": (
+        "def build_validation_env", "def _wait_processes_gone", "def proof_home_dir",
+    ),
 }
 
 
@@ -14858,6 +14921,13 @@ def reconcile_tree(
     for rel in _reconcile_handoff_admission_origin_final(dst):
         result.total += 1
         result.fixed.append(rel)
+    # validate_installed.py resolves branded in the replay, so the fork's two
+    # LD_LIBRARY_PATH entries ride again after it (see
+    # _reconcile_validate_installed_ld_paths).
+    for rel in _reconcile_validate_installed_ld_paths(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
     # The bundled-release workflow is fork-preferred in the replay above, so
     # its retired canary-tag patterns and its missing notary preflight win
     # their hunks over the synced tree.  Normalize both after every merge,
