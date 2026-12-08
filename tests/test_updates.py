@@ -98,14 +98,16 @@ from hundredways.updates import (
     _reconcile_pnpm_lock_final_sync,
     _reconcile_shared_named_export_order,
     _reconcile_ui_tui_import_order,
+    _reconcile_desktop_import_order,
+    _reconcile_desktop_overview_link_expectation,
     _sort_brand_import_statements,
     _sort_brand_named_export_blocks,
+    _sort_brand_named_import_blocks,
     _reconcile_brand_relative_export_order,
     _reconcile_desktop_notification_timer_teardown,
     _reconcile_installer_script_e2e_quiescence,
     _reconcile_pm_client_slow_worker_exit,
     _reconcile_pm_client_worker_wait_test,
-    _reconcile_release_version_from_ref_mock,
     _reconcile_update_takeover_watchdog,
     _reconcile_windows_e2e_mode_a_timeout,
     _reconcile_windows_e2e_open_app_update_churn,
@@ -113,7 +115,6 @@ from hundredways.updates import (
     _reconcile_installer_script_e2e_quiescence,
     _reconcile_pm_client_slow_worker_exit,
     _reconcile_pm_client_worker_wait_test,
-    _reconcile_release_version_from_ref_mock,
     _reconcile_update_takeover_watchdog,
     _reconcile_windows_e2e_mode_a_timeout,
     _reconcile_windows_e2e_open_app_update_churn,
@@ -290,6 +291,7 @@ from hundredways.updates import (
     _HANDOFF_BUNDLED_WORKFLOW_NEW_8,
     _reconcile_handoff_admission_origin_final,
     _reconcile_validate_installed_ld_paths,
+    _reconcile_r2_fork_deltas,
     ChannelStoreSeamAnchorError,
     _CHANNEL_SEAM_CANARY_WORKFLOW_REL,
     _CHANNEL_SEAM_RELEASES_REL,
@@ -13297,22 +13299,6 @@ def test_reconcile_windows_install_update_e2e_timeout(tmp_path):
     assert _reconcile_windows_install_update_e2e_timeout(str(candidate)) == 0
 
 
-def test_reconcile_release_version_from_ref_mock(tmp_path):
-    candidate = tmp_path / "candidate"
-    target = candidate / "tests" / "scripts" / "test_release_version_from_ref.py"
-    target.parent.mkdir(parents=True)
-    target.write_text(
-        "    def run(argv):\n"
-        '        if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:\n'
-        "            return json.dumps([releases])\n",
-        encoding="utf-8",
-    )
-    assert _reconcile_release_version_from_ref_mock(str(candidate)) == 1
-    updated = target.read_text(encoding="utf-8")
-    assert 'argv[:3] == ["gh", "api", "--paginate"]' in updated
-    assert "json.dumps(releases)" in updated
-    assert "--slurp" not in updated
-    assert _reconcile_release_version_from_ref_mock(str(candidate)) == 0
 
 
 def test_reconcile_pm_client_worker_wait_test_created(tmp_path):
@@ -13480,21 +13466,6 @@ def test_reconcile_windows_install_update_e2e_timeout(tmp_path):
     assert _reconcile_windows_install_update_e2e_timeout(str(candidate)) == 0
 
 
-def test_reconcile_release_version_from_ref_mock(tmp_path):
-    candidate = tmp_path / "candidate"
-    target = candidate / "tests" / "scripts" / "test_release_version_from_ref.py"
-    target.parent.mkdir(parents=True)
-    target.write_text(
-        "    def run(argv):\n"
-        '        if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:\n'
-        "            return json.dumps([releases])\n",
-        encoding="utf-8",
-    )
-    assert _reconcile_release_version_from_ref_mock(str(candidate)) == 1
-    updated = target.read_text(encoding="utf-8")
-    assert 'argv[:3] == ["gh", "api", "--paginate"]' in updated
-    assert "json.dumps(releases)" in updated
-    assert _reconcile_release_version_from_ref_mock(str(candidate)) == 0
 
 
 def test_reconcile_pm_client_worker_wait_test_created(tmp_path):
@@ -13588,6 +13559,89 @@ def test_r2_multipart_collision_keeps_the_branded_upstream_download(tmp_path):
     text = (Path(dst) / rel).read_text()
     assert text == upstream
     assert "fork-stale-download" not in text
+
+
+def test_e2e_desktop_core_collision_keeps_the_branded_sharded_shape(tmp_path):
+    """The fork's unsharded timeout-30 copy must not drop upstream's shard matrix."""
+    rel = ".github/workflows/e2e-desktop-core.yml"
+    base = (
+        "  core:\n"
+        "    name: Desktop core E2E (Linux)\n"
+        "    timeout-minutes: 40\n"
+    )
+    upstream = (
+        "  core:\n"
+        "    name: Desktop core E2E (Linux, ${{ matrix.shard }}/${{ strategy.job-total }})\n"
+        "    timeout-minutes: 40\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        shard: [1, 2, 3]\n"
+    )
+    fork = (
+        "  core:\n"
+        "    name: Desktop core E2E (Linux)\n"
+        "    timeout-minutes: 30\n"
+    )
+    assert _merge_fork_edits(base, upstream, fork)[1] is True
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+    reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
+    text = (Path(dst) / rel).read_text()
+    assert text == upstream
+    assert "matrix.shard" in text and "timeout-minutes: 40" in text
+
+
+def test_r2_collision_keeps_branded_and_reapplies_fork_deltas(tmp_path):
+    """The branded download plane wins; the fork transport layer rides again after it."""
+    rel = "scripts/releases/r2.py"
+    base = (
+        "def signed_request():\n    return 'old'\n\n\n"
+        "def read_public_receipt(base, key):\n"
+        "    conn.request('GET', parsed.path)\n"
+    )
+    from hundredways.updates import _HANDOFF_R2_OLD_1
+
+    upstream = (
+        "def signed_request():\n    return 'new'\n\n\n"
+        "def _wait_for_retry():\n    return True\n\n\n"
+        "class _DownloadCancelled(Exception):\n    pass\n\n\n"
+        + _HANDOFF_R2_OLD_1 + "\n\n"
+        "def download_public_object(base, key, file, headers):\n"
+        "    _download_url(public_artifact_url(base, key), file, headers,\n"
+        "                  expected_size=1, expected_sha256='x', ranged=True)\n\n\n"
+        "def public_url_for(base_url: str, key: str) -> str:\n"
+        "    return f\"{base_url.rstrip('/')}/{quote(key, safe='/')}\"\n\n\n"
+        'DEFAULT_PUBLIC_URL = "https://nastech-assets.nastechresearch.com"\n'
+        "def _copy():\n"
+        "    try:\n"
+        "        root = ET.fromstring(text)  # noqa: S314 -- release tooling runs on CI's stdlib-only Python; parses our own R2 bucket's API response\n"
+        "    except Exception:\n        raise\n"
+    )
+    fork = (
+        "def signed_request():\n    return 'fork-stale'\n\n\n"
+        "class OutsideArchive(ValueError):\n    pass\n\n\n"
+        "def public_artifact_path(base, archive, url):\n    return url\n"
+    )
+    assert _merge_fork_edits(base, upstream, fork)[1] is True
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+    reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
+    text = (Path(dst) / rel).read_text()
+    assert "def _wait_for_retry(" in text and "class _DownloadCancelled" in text
+    assert "class OutsideArchive" in text and "def public_artifact_path(" in text
+    assert "parsed.path.replace('%2B', '+')" in text
+    assert "safe='/+'" in text and "workers.dev" in text
+    assert "noqa: S314" not in text
+    assert "fork-stale" not in text
+    assert _reconcile_r2_fork_deltas(dst) == []
+
+
+def test_r2_fork_deltas_fail_closed_without_either_shape(tmp_path):
+    """Neither the fork delta nor its branded anchor: refuse instead of shipping r2 bare."""
+    rel = "scripts/releases/r2.py"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text("def signed_request():\n    return 'x'\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="re-derive"):
+        _reconcile_r2_fork_deltas(str(tmp_path))
 
 
 def test_validate_installed_collision_keeps_branded_and_reapplies_ld_paths(tmp_path):
@@ -13779,6 +13833,78 @@ def test_ui_tui_import_blocks_are_resorted_after_rename():
     assert updated.index("'react'") > updated.index("'@nastech/ink'")
     assert updated.index("../i18n/runtime.js") > updated.index("'react'")
     assert _sort_brand_import_statements(updated) == updated
+
+
+def test_desktop_import_blocks_are_resorted_to_the_lint_order(tmp_path):
+    """Desktop files sorted under the fork's warn-level rule must meet the error-level order."""
+    text = (
+        "import { NastechGateway } from '@/nastech'\n"
+        "import { McpTestResult } from '@/lib/mcp'\n"
+        "import {\n"
+        "  NASTECH_CLOUD_MANAGED,\n"
+        "  isNastechCloudUrl,\n"
+        "} from '@/lib/cloud'\n"
+    )
+    updated = _sort_brand_named_import_blocks(_sort_brand_import_statements(text))
+    lines = updated.splitlines()
+    assert lines.index("} from '@/lib/cloud'") == 3
+    assert lines.index("import { McpTestResult } from '@/lib/mcp'") == 4
+    assert lines.index("import { NastechGateway } from '@/nastech'") == 5
+    assert updated.index("isNastechCloudUrl") < updated.index("NASTECH_CLOUD_MANAGED")
+    assert _sort_brand_named_import_blocks(
+        _sort_brand_import_statements(updated)) == updated
+    # The reconcile walks only the desktop tree and is idempotent.
+    target = tmp_path / "apps/desktop/src/x.ts"
+    target.parent.mkdir(parents=True)
+    target.write_text(text, encoding="utf-8")
+    assert _reconcile_desktop_import_order(str(tmp_path)) == ["apps/desktop/src/x.ts"]
+    assert _reconcile_desktop_import_order(str(tmp_path)) == []
+
+
+def test_import_sorter_skips_from_less_import_lines_without_stalling():
+    """A template-embedded ``import json, sys`` line starts a run the sorter cannot read.
+
+    The run parser finds no ``from`` clause before the blank line, marks the
+    run unclean, and must emit the line and move on -- retrying the same line
+    forever hung the CI pipeline at full CPU in this loop.
+    """
+    text = (
+        "const script = `\n"
+        "import json, sys\n"
+        "\n"
+        "print(sys.argv)\n"
+        "`\n"
+        "import { b } from './b'\n"
+        "import { a } from './a'\n"
+    )
+    updated = _sort_brand_import_statements(text)
+    assert "import json, sys" in updated
+    assert updated.index("'./a'") < updated.index("'./b'")
+    assert _sort_brand_import_statements(updated) == updated
+
+
+def test_desktop_overview_link_expectation_follows_the_branded_fixture(tmp_path):
+    """The pane names the button by the fixture href's host+path; the expectation must too."""
+    rel = "apps/desktop/src/app/redesign/overview-pane.test.tsx"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "expect(within(items).getByRole('button', { name: /nastechresearch\\.github\\.io\\/release/ })).toBeTruthy()\n"
+        "const url = 'Review https://nastechresearch.github.io/nastech-agent/release before shipping.'\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == [rel]
+    updated = path.read_text(encoding="utf-8")
+    assert r"/nastechresearch\.com\/release/" in updated
+    assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == []
+    # Today's branding maps the fixture host directly, so the branded
+    # expectation already matches the rendered name and is left alone.
+    path.write_text(
+        "expect(within(items).getByRole('button', { name: /nastechresearch\\.com\\/release/ })).toBeTruthy()\n"
+        "const url = 'Review https://nastechresearch.com/release before shipping.'\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == []
 
 
 def test_floating_promise_sites_are_voided(tmp_path):
@@ -14006,6 +14132,60 @@ def test_pnpm_lock_final_sync_repairs_the_replayed_lock(tmp_path):
     assert "  glob@>=9: 14.0.3" in text
     assert "oxlint@1.94.0" in doc["packages"]
     assert "glob@14.0.3" in doc["packages"]
+    # Idempotent on its own output.
+    assert _reconcile_pnpm_lock_final_sync(
+        str(dst), str(upstream), BrandingRules()) == []
+
+
+def test_pnpm_lock_final_sync_repoints_ui_digest_at_fork_tarball(tmp_path):
+    """The final sync must not leave upstream's ui digest under the fork's key.
+
+    Branding renames ``@nous-research/ui`` to the fork scope, whose tarball
+    has different bytes and therefore a different integrity.  Restoring
+    package records from the branded upstream lock puts upstream's digest
+    back under the fork's key (the earlier ui-integrity pass already ran),
+    and a frozen install then fails integrity.  The final sync repoints
+    the digest at the fork's published tarball as its last act.
+    """
+    version = sorted(_NASTECH_UI_INTEGRITY)[-1]
+    expected = _NASTECH_UI_INTEGRITY[version]
+    dst = tmp_path / "candidate"
+    upstream = tmp_path / "upstream"
+    dst.mkdir(parents=True)
+    upstream.mkdir(parents=True)
+    (dst / "package.json").write_text(json.dumps({
+        "devDependencies": {"@nastech-research/ui": version},
+    }))
+    lock_template = (
+        "lockfileVersion: '9.0'\n"
+        "\n"
+        "importers:\n"
+        "  .:\n"
+        "    devDependencies:\n"
+        "      '@{scope}/ui':\n"
+        f"        specifier: {version}\n"
+        f"        version: {version}\n"
+        "\n"
+        "packages:\n"
+        "  '@{scope}/ui@{version}':\n"
+        "    resolution: {integrity: sha512-AAAAAAAA}\n"
+        "\n"
+        "snapshots:\n"
+        "  '@{scope}/ui@{version}':\n"
+    )
+    (upstream / "pnpm-lock.yaml").write_text(
+        lock_template.replace("{scope}", "nous-research").replace("{version}", version),
+        encoding="utf-8")
+    (dst / "pnpm-lock.yaml").write_text(
+        lock_template.replace("{scope}", "nastech-research").replace("{version}", version),
+        encoding="utf-8")
+
+    changed = _reconcile_pnpm_lock_final_sync(
+        str(dst), str(upstream), BrandingRules())
+    assert changed == ["pnpm-lock.yaml"]
+    text = (dst / "pnpm-lock.yaml").read_text(encoding="utf-8")
+    assert "sha512-AAAAAAAA" not in text
+    assert expected in text
     # Idempotent on its own output.
     assert _reconcile_pnpm_lock_final_sync(
         str(dst), str(upstream), BrandingRules()) == []
