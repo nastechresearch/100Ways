@@ -270,7 +270,9 @@ LANES = (
     Lane("ci", True, "the full CI pipeline"),
 )
 
+NAMES = tuple(lane.name for lane in LANES)
 DEFAULT = frozenset(lane.name for lane in LANES if lane.default)
+CANARY = frozenset(NAMES) - {"upgrade", "termux"}
 '''
 
 

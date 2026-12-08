@@ -9095,7 +9095,11 @@ def _reconcile_handoff_env_pins_after_replay(dst: str) -> list[str]:
             continue
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
-        if new in text:
+        if new in text or "RELEASE_HANDOFF_STORE:" in text:
+            # Already pinned (the pre-replay pin may sit non-contiguously).
+            continue
+        if "RELEASE_CHANNEL_STORE:" not in text:
+            # A seed predating the channel seam carries no pin to re-apply.
             continue
         if text.count(old) != 1:
             raise ValueError(
