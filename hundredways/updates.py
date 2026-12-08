@@ -26,6 +26,7 @@ import ast
 import difflib
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import re
@@ -1720,7 +1721,8 @@ _BRAND_NAMED_IMPORT_RE = re.compile(
 def _sort_brand_named_import_blocks(text: str) -> str:
     """Sort names inside ``import { ... } from '...'`` blocks (natural, ascending).
 
-    ``perfectionist/sort-named-imports`` is an error in the shared lint config.
+    ``perfectionist/sort-named-imports`` is an error in the shared lint config
+    and sorts by the local binding name (the alias, not the imported name).
     The rename moves names across the collator order (``isHermesCloudUrl``
     sorts after ``HERMES_CLOUD_MANAGED`` upstream, ``isNastechCloudUrl``
     before ``NASTECH_CLOUD_MANAGED`` once branded), and fork-authored blocks
@@ -1736,7 +1738,7 @@ def _sort_brand_named_import_blocks(text: str) -> str:
 
         def sort_key(entry: str) -> tuple:
             base = re.sub(r"^type\s+", "", entry)
-            return (_brand_natural_key(base.split(" as ")[0].strip()), entry)
+            return (_brand_natural_key(base.split(" as ")[-1].strip()), entry)
 
         if len(entries) < 2:
             return match.group(0)
@@ -1793,13 +1795,13 @@ def _reconcile_desktop_overview_link_expectation(dst: str) -> list[str]:
 
     Upstream's group-chat test expects the link button to be named by its
     fixture URL (``nousresearch.com/release``).  The pane derives the
-    button title as the fixture href's hostname+path (``linkLabel``), and
-    branding now maps the fixture host directly
-    (``nousresearch.com`` -> ``nastechresearch.com``), so the branded
-    expectation already matches the rendered name.  Expectations written
-    under the older Pages mapping (host-only ``github.io/release`` or the
-    ``github.io/nastech-agent/release`` rewrite) are rewritten to the
-    current form; fail closed when no known form ships.
+    button title as the fixture href's hostname+path (``linkLabel``).
+    ``_reconcile_domains`` runs before this rule and migrates the fixture
+    URL to the Pages form (``nastechresearch.github.io/nastech-agent/
+    release``), but the escaped regex literal only gains the host
+    (``nastechresearch\\.github\\.io\\/release``), so the expectation is
+    rewritten to the fixture's full path; fail closed when neither form
+    ships.
     """
     rel = "apps/desktop/src/app/redesign/overview-pane.test.tsx"
     path = os.path.join(dst, *rel.split("/"))
@@ -1807,22 +1809,18 @@ def _reconcile_desktop_overview_link_expectation(dst: str) -> list[str]:
         return []
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
-    current = r"/nastechresearch\.com\/release/"
-    legacy = (
-        r"/nastechresearch\.github\.io\/nastech-agent\/release/",
-        r"/nastechresearch\.github\.io\/release/",
-    )
-    present = [form for form in legacy if form in text]
-    if current in text and not present:
+    old = r"/nastechresearch\.github\.io\/release/"
+    new = r"/nastechresearch\.github\.io\/nastech-agent\/release/"
+    if new in text and old not in text:
         return []
-    if len(present) == 1 and current not in text and text.count(present[0]) == 1:
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text.replace(present[0], current, 1))
-        return [rel]
-    raise ValueError(
-        f"{rel} carries neither the branded-fixture link expectation nor "
-        "its host-only predecessor; re-derive the anchor from upstream's "
-        "current overview-pane test instead of weakening the assertion.")
+    if text.count(old) != 1 or new in text:
+        raise ValueError(
+            f"{rel} carries neither the branded-fixture link expectation nor "
+            "its host-only predecessor; re-derive the anchor from upstream's "
+            "current overview-pane test instead of weakening the assertion.")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text.replace(old, new, 1))
+    return [rel]
 
 
 def _reconcile_ui_tui_import_order(dst: str) -> list[str]:
@@ -4878,24 +4876,26 @@ def _reconcile_ci_runner_budgets(dst: str) -> list[str]:
     text = _reconcile_budget_read(dst, rel)
     if text is not None:
         updated = text
-        slice_env = "          NASTECH_TEST_SLICE: ${{ matrix.slice || '' }}\n"
-        # Scope the presence check to the ``os-tests`` step's env block: the
-        # ``e2e-windows`` job below already sets ``NASTECH_TEST_FILE_TIMEOUT``,
-        # so a whole-file "is the token present?" test is always false and the
-        # Windows-only row silently kept the 300 s per-file default (the
-        # desktop-update hand-off file was SIGKILLed there).  The ``slice_env``
-        # anchor is unique to the ``os-tests`` step, and the injected block is
+        # The os-tests and os-tests-win-arm64 run steps: their Windows rows
+        # drive the desktop-update hand-off on the free 4-core image and need
+        # the same 900 s per-file cap the e2e-windows lane already uses, or
+        # the hand-off file is SIGKILLed at the 300 s default.  Each workers
+        # line anchors its own step's env block (the e2e-windows job further
+        # down carries the literal '16' too, but its env already sets the cap
+        # and the win-arm64 step comes first), and the injected block is
         # matched verbatim, so this is a fixed point once applied.
-        file_timeout_env = (
-            slice_env
-            + "          # e2e-windows already runs NASTECH_TEST_FILE_TIMEOUT=900 on the\n"
-            "          # same 4-core image; the Windows-only row needs the same headroom\n"
-            "          # (its desktop-update hand-off file was killed at the 300 s\n"
-            "          # default). Harmless for the macOS rows.\n"
-            "          NASTECH_TEST_FILE_TIMEOUT: '900'\n"
-        )
-        if file_timeout_env not in updated and slice_env in updated:
-            updated = updated.replace(slice_env, file_timeout_env)
+        for workers_env in (
+            "          NASTECH_TEST_WORKERS: ${{ matrix.workers }}\n",
+            "          NASTECH_TEST_WORKERS: '16'\n",
+        ):
+            boosted = (
+                workers_env
+                + "          # Free 4-core runner: the desktop-update hand-off file needs\n"
+                "          # the same 900 s per-file cap e2e-windows already uses.\n"
+                "          NASTECH_TEST_FILE_TIMEOUT: '900'\n"
+            )
+            if boosted not in updated and workers_env in updated:
+                updated = updated.replace(workers_env, boosted, 1)
         if updated != text:
             _reconcile_budget_write(dst, rel, updated)
             fixed.append(rel)
@@ -4904,25 +4904,17 @@ def _reconcile_ci_runner_budgets(dst: str) -> list[str]:
     text = _reconcile_budget_read(dst, rel)
     if text is not None:
         updated = text.replace(
-            "    # A typical run is ~17 min; one slow runner took 28 min for the same work "
-            "(run 36295230146).\n"
-            "    timeout-minutes: 75\n",
-            "    # Upstream runs this on a 32-core windows-latest image (~17 min). This\n"
-            "    # repo only has the free 4-core windows-latest, where the per-install Node\n"
-            "    # dependency build is the long pole (one install already exceeded 25 min\n"
-            "    # at 6-way worker contention). The lane needs both a lower worker count\n"
-            "    # and a larger wall-clock budget than upstream's comment assumes.\n"
-            "    timeout-minutes: 120\n",
+            "    timeout-minutes: 45\n"
+            "    strategy:\n",
+            "    # Upstream measures the longest journey at ~18 min on 4 vCPU; this\n"
+            "    # repo's free windows-latest is the same 4-core SKU but noisier, so\n"
+            "    # the per-journey wall clock doubles upstream's bound.\n"
+            "    timeout-minutes: 90\n"
+            "    strategy:\n",
         )
         updated = updated.replace(
-            "          # One journey per file, all in parallel (each is mostly network + subprocess "
-            "wait).\n"
-            "          NASTECH_TEST_WORKERS: '6'\n",
-            "          # One journey per file, in parallel (each is mostly network +\n"
-            "          # subprocess wait). Upstream runs 6 on a 32-core host; on the free\n"
-            "          # 4-core windows-latest 6 concurrent installs starve each other's\n"
-            "          # npm ci / native build. Match the runner's core count.\n"
-            "          NASTECH_TEST_WORKERS: '4'\n",
+            "NASTECH_TEST_FILE_TIMEOUT: '2400'",
+            "NASTECH_TEST_FILE_TIMEOUT: '3600'",
         )
         if updated != text:
             _reconcile_budget_write(dst, rel, updated)
@@ -7174,7 +7166,79 @@ _HANDOFF_SMOKE_TEST_EDITS = (
     (_HANDOFF_SMOKE_TEST_OLD_10, _HANDOFF_SMOKE_TEST_NEW_10),
     (_HANDOFF_SMOKE_TEST_OLD_11, _HANDOFF_SMOKE_TEST_NEW_11),
     (_HANDOFF_SMOKE_TEST_OLD_12, _HANDOFF_SMOKE_TEST_NEW_12),
-    (_HANDOFF_SMOKE_TEST_OLD_13, _HANDOFF_SMOKE_TEST_NEW_13),
+    (_HANDOFF_SMOKE_TEST_OLD_13, _HANDOFF_SMOKE_TEST_NEW_13),    (
+        r'''@pytest.mark.parametrize('arch,appimage_arch', [('x64', 'x86_64'), ('arm64', 'arm64')])
+def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, r2_server, arch, appimage_arch):  # health: allow F811 -- pytest injects the imported r2_server fixture by parameter name
+    env = transport_env(tmp_path, r2_server, commit=False)
+    release = tmp_path / 'apps/desktop/release'
+    release.mkdir(parents=True)
+    target = f'linux-{arch}'
+    filename = f'NastechBundled-0.28.0-linux-{appimage_arch}.AppImage'
+    payload = b'AppImage transport fixture only'
+    (release / filename).write_bytes(payload)
+    (release / ('canary-linux.yml' if arch == 'x64' else 'canary-linux-arm64.yml')).write_bytes(b'version: fixture\n')
+    jobs = _workflow()['jobs']
+    (stage,) = [step for step in jobs[linux_builds(jobs)[target]]['steps']
+                if 'scripts.releases.handoff stage' in step.get('run', '')]
+    staged = shell_step(tmp_path, r2_server, '', '', {**env, 'NASTECH_ARCHIVE_TAG': TAG, 'TARGET': target},
+                        script=stage['run'])
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+
+    # Public smoke must validate and fetch the exact arch-pinned AppImage without R2 credentials.
+    validate_step = smoke_workflow()['jobs']['validate']['steps'][0]['run']
+    for bad in ('linux/x64/zip', 'linux/arm64/dmg', 'linux/riscv64/appimage'):
+        assert shell_step(tmp_path, r2_server, '', '', {'TARGET': bad}, script=validate_step).returncode != 0
+    assert shell_step(tmp_path, r2_server, '', '', {'TARGET': f'linux/{arch}/appimage'}, script=validate_step).returncode == 0
+
+    public_env = {key: '' if key.startswith('CLOUDFLARE_') else value for key, value in env.items()}
+    public_env.update(PLATFORM='linux', ARCH=arch, FORMAT='appimage')
+    r2_server.requests.clear()
+    result = shell_step(tmp_path, r2_server, '', '', public_env, script=smoke_fetch_script())
+    assert result.returncode == 0, result.stdout + result.stderr
+    selected = Path((tmp_path / 'output').read_text(encoding='utf-8-sig').strip().removeprefix('path='))
+    assert selected.name == filename and selected.read_bytes() == payload
+    witness = json.loads((tmp_path / 'smoke/out/download.json').read_text(encoding='utf-8-sig'))
+    assert witness['commit'] == SHA and witness['artifact']['sha256'] == hashlib.sha256(payload).hexdigest()
+    assert all(method == 'GET' and 'Authorization' not in headers for method, _, headers in r2_server.requests)
+''',
+        r'''@pytest.mark.parametrize('arch,appimage_arch', [('x64', 'x86_64'), ('arm64', 'arm64')])
+def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, release_store, arch, appimage_arch):
+    env = handoff_env(tmp_path, release_store, commit=False)
+    release = tmp_path / 'apps/desktop/release'
+    release.mkdir(parents=True)
+    target = f'linux-{arch}'
+    filename = f'NastechBundled-0.28.0-linux-{appimage_arch}.AppImage'
+    payload = b'AppImage transport fixture only'
+    (release / filename).write_bytes(payload)
+    (release / ('canary-linux.yml' if arch == 'x64' else 'canary-linux-arm64.yml')).write_bytes(b'version: fixture\n')
+    jobs = _workflow()['jobs']
+    (stage,) = [step for step in jobs[linux_builds(jobs)[target]]['steps']
+                if 'scripts.releases.handoff stage' in step.get('run', '')]
+    staged = shell_step(tmp_path, None, '', '', {**env, 'NASTECH_ARCHIVE_TAG': TAG, 'TARGET': target},
+                        script=stage['run'], store=release_store)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+
+    # Public smoke must validate and fetch the exact arch-pinned AppImage without R2 credentials.
+    validate_step = smoke_workflow()['jobs']['validate']['steps'][0]['run']
+    for bad in ('linux/x64/zip', 'linux/arm64/dmg', 'linux/riscv64/appimage'):
+        assert shell_step(tmp_path, None, '', '', {'TARGET': bad}, script=validate_step).returncode != 0
+    assert shell_step(tmp_path, None, '', '', {'TARGET': f'linux/{arch}/appimage'}, script=validate_step).returncode == 0
+
+    fetch_env = {**env, 'PLATFORM': 'linux', 'ARCH': arch, 'FORMAT': 'appimage'}
+    before = len(release_store.calls())
+    result = shell_step(tmp_path, None, '', '', fetch_env, script=smoke_fetch_script(), store=release_store)
+    assert result.returncode == 0, result.stdout + result.stderr
+    selected = Path((tmp_path / 'output').read_text(encoding='utf-8-sig').strip().removeprefix('path='))
+    assert selected.name == filename and selected.read_bytes() == payload
+    witness = json.loads((tmp_path / 'smoke/out/download.json').read_text(encoding='utf-8-sig'))
+    assert witness['commit'] == SHA and witness['artifact']['sha256'] == hashlib.sha256(payload).hexdigest()
+    reads = release_store.calls()[before:]
+    assert reads, 'the smoke fetch never reached the release store'
+    assert all('-X' not in call for call in reads), reads
+''',
+    ),
+
+
 )
 
 # The admission test runs the real step in a fake clone, so the clone has to carry
@@ -7450,6 +7514,362 @@ _VALIDATE_INSTALLED_LD_NEW = '''\
         )),
 '''
 _VALIDATE_INSTALLED_LD_MARKER = 'str(root / "tools/python" / prefix.relative_to("/") / "lib")'
+
+
+def _reconcile_workflow_with_duplicates(dst: str) -> list[str]:
+    """Drop identical duplicate keys inside workflow ``with:`` blocks.
+
+    The replay can union the fork's static input passing with upstream's
+    lane-driven line for the same reusable-call input (both additions are
+    clean in a three-way merge), leaving one key twice in a ``with:``
+    mapping -- tolerated by lenient YAML readers but a duplicate-key
+    error under the strict reader the release tests use.  Identical
+    values dedupe to the first occurrence; differing values fail closed
+    for re-derivation instead of silently picking one.
+    """
+    workflows = os.path.join(dst, ".github", "workflows")
+    if not os.path.isdir(workflows):
+        return []
+    fixed: list[str] = []
+    for name in sorted(os.listdir(workflows)):
+        if not name.endswith((".yml", ".yaml")):
+            continue
+        rel = f".github/workflows/{name}"
+        path = os.path.join(dst, rel)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.read().splitlines(keepends=True)
+        except OSError:
+            continue
+        out: list[str] = []
+        changed = False
+        index = 0
+        while index < len(lines):
+            with_match = re.match(r"^(\s*)with:\s*(?:#.*)?$", lines[index].rstrip("\n"))
+            if with_match is None:
+                out.append(lines[index])
+                index += 1
+                continue
+            indent = len(with_match.group(1))
+            out.append(lines[index])
+            index += 1
+            seen: dict[str, list[str]] = {}
+            while index < len(lines):
+                entry = re.match(r"^(\s*)([A-Za-z0-9_-]+):", lines[index].rstrip("\n"))
+                if entry is None or len(entry.group(1)) != indent + 2:
+                    break
+                key = entry.group(2)
+                block = [lines[index]]
+                index += 1
+                while index < len(lines):
+                    nxt = lines[index]
+                    if nxt.strip() and len(nxt) - len(nxt.lstrip(" ")) <= indent + 2:
+                        break
+                    block.append(nxt)
+                    index += 1
+                trailing: list[str] = []
+                while block and not block[-1].strip():
+                    trailing.append(block.pop())
+                trailing.reverse()
+                if key in seen:
+                    if seen[key] != block:
+                        raise ValueError(
+                            f"{rel}: duplicate with: key {key!r} carries differing "
+                            "values after the replay; re-derive the block instead "
+                            "of guessing which input passing wins.")
+                    changed = True
+                    out.extend(trailing)
+                    continue
+                seen[key] = block
+                out.extend(block)
+                out.extend(trailing)
+        if not changed:
+            continue
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("".join(out))
+        fixed.append(rel)
+    return fixed
+
+
+_MANUAL_ONLY_E2E_TRIGGER_BLOCKS = {
+    ".github/workflows/canary-e2e.yml": (
+        "  workflow_run:\n"
+        "    workflows: ['Canary Release']\n"
+        "    types: [completed]\n"
+    ),
+    ".github/workflows/install-e2e-red.yml": (
+        "  workflow_run:\n"
+        "    workflows: ['Canary E2E']\n"
+        "    types: [completed]\n"
+    ),
+}
+
+
+def _reconcile_e2e_manual_only_triggers(dst: str) -> list[str]:
+    """Drop the ``workflow_run`` triggers from the manual-only e2e workflows.
+
+    Upstream made Canary E2E and the install-e2e red tracker manual-only:
+    Stable Release runs the suites itself and tracks red inside the same
+    run, and a ``workflow_run`` chained off a token-dispatched Canary
+    Release never fires anyway.  The fork's copies still carry the
+    chained triggers, which would run the whole set twice.  Fail closed
+    when a block has another shape.
+    """
+    fixed: list[str] = []
+    for rel, block in _MANUAL_ONLY_E2E_TRIGGER_BLOCKS.items():
+        path = os.path.join(dst, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        if block not in text:
+            if "workflow_run:" in text:
+                raise ValueError(
+                    f"{rel} carries a workflow_run trigger in a shape this rule "
+                    "does not re-derive; re-derive the strip against upstream's "
+                    "current workflow instead of guessing.")
+            continue
+        if text.count(block) != 1 or "workflow_dispatch:" not in text:
+            raise ValueError(
+                f"{rel} carries a workflow_run trigger in a shape this rule "
+                "does not re-derive; re-derive the strip against upstream's "
+                "current workflow instead of guessing.")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text.replace(block, "", 1))
+        fixed.append(rel)
+    return fixed
+
+
+def _reconcile_kanban_worker_argv_sorted_expectation(dst: str) -> list[str]:
+    """Fix the ``sorted()`` expectation in the kanban worker argv test.
+
+    The test asserts a workspace holds exactly its two decoy modules by
+    comparing ``sorted(...)`` against a bootstrap-first literal, which can
+    never equal its own sorted output.  Accept the sorted literal,
+    rewrite the unsorted one, and fail closed on any other shape.
+    """
+    rel = "tests/nastech_cli/test_kanban_worker_argv.py"
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    good = '== ["inspect.py", "nastech_bootstrap.py"]'
+    bad = '== ["nastech_bootstrap.py", "inspect.py"]'
+    if good in text and bad not in text:
+        return []
+    if text.count(bad) == 1 and good not in text:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text.replace(bad, good, 1))
+        return [rel]
+    raise ValueError(
+        f"{rel} carries neither the sorted decoy expectation nor its "
+        "unsorted predecessor; re-derive the anchor from upstream's "
+        "current test instead of weakening the assertion.")
+
+
+def _reconcile_codeql_trusted_pins(
+    dst: str, upstream_src: str, rules: BrandingRules,
+) -> list[str]:
+    """Re-pin trusted-function hashes for branding-only body changes.
+
+    The pin file hashes upstream function bodies; branding renames tokens
+    inside those bodies (env vars, module names), changing the hash
+    without changing semantics.  An entry is re-pinned only when the
+    upstream body still hashes to the pin AND the candidate body is
+    exactly that body branded -- any other divergence keeps the sync
+    fail-closed for a human CodeQL review instead of blessing it.
+    """
+    pin_rel = ".github/codeql/trusted-functions.json"
+    pin_path = os.path.join(dst, pin_rel)
+    checker_path = os.path.join(
+        dst, "scripts", "ci", "check_codeql_trusted_functions.py")
+    if not upstream_src or not os.path.isfile(pin_path) \
+            or not os.path.isfile(checker_path):
+        return []
+    spec = importlib.util.spec_from_file_location(
+        "_candidate_codeql_checker", checker_path)
+    if spec is None or spec.loader is None:
+        return []
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    try:
+        with open(pin_path, encoding="utf-8") as fh:
+            pin_text = fh.read()
+        pins = json.loads(pin_text)
+    except (OSError, ValueError):
+        return []
+
+    def _upstream_rel(branded: str) -> str:
+        for new, old in (("nastech_cli/", "hermes_cli/"),
+                         ("nastech_agent/", "hermes_agent/")):
+            if branded.startswith(new):
+                return old + branded[len(new):]
+        if branded == "nastech_constants.py":
+            return "hermes_constants.py"
+        return branded
+
+    changed = False
+    for entry in pins.get("trusted", []):
+        name, file_rel, pin_hash = entry.get("name"), entry.get("file"), entry.get("sha256")
+        if not name or not file_rel or not pin_hash:
+            continue
+        cand_path = os.path.join(dst, file_rel)
+        if not os.path.isfile(cand_path):
+            raise ValueError(
+                f"{pin_rel} pins {file_rel}::{name}, which the candidate "
+                "no longer carries; re-derive the pin set instead of "
+                "dropping the trusted function.")
+        with open(cand_path, encoding="utf-8") as fh:
+            cand_text = fh.read()
+        cand_hash = checker.code_hash(cand_text, name)
+        if cand_hash is None:
+            raise ValueError(
+                f"{pin_rel} pins {file_rel}::{name}, which the candidate "
+                "no longer defines; re-derive the pin set instead of "
+                "dropping the trusted function.")
+        if cand_hash == pin_hash:
+            continue
+        upstream_path = os.path.join(upstream_src, _upstream_rel(file_rel))
+        if not os.path.isfile(upstream_path):
+            raise ValueError(
+                f"{pin_rel} pins {file_rel}::{name} but upstream carries "
+                "no source file to verify the branded body against; "
+                "re-derive the pin set instead of guessing.")
+        with open(upstream_path, encoding="utf-8") as fh:
+            upstream_text = fh.read()
+        upstream_name = None
+        for candidate_name in {name, name.replace("nastech", "hermes")}:
+            if checker.code_hash(upstream_text, candidate_name) is not None:
+                upstream_name = candidate_name
+                break
+        if upstream_name is None \
+                or checker.code_hash(upstream_text, upstream_name) != pin_hash:
+            raise ValueError(
+                f"{pin_rel} pins {file_rel}::{name} at a hash upstream's "
+                "current body no longer produces; that trusted function "
+                "changed upstream and needs a human CodeQL review, not a "
+                "branding re-pin.")
+        if checker.code_hash(rules.transform_text(upstream_text), name) != cand_hash:
+            raise ValueError(
+                f"{file_rel}::{name} is not the branded form of upstream's "
+                "trusted body; re-pinning it would bless a divergence "
+                "nobody reviewed.")
+        pin_text = pin_text.replace(pin_hash, cand_hash, 1)
+        changed = True
+    if not changed:
+        return []
+    with open(pin_path, "w", encoding="utf-8") as fh:
+        fh.write(pin_text)
+    return [pin_rel]
+
+
+def _reconcile_commit_claim_trust_boundary(dst: str) -> list[str]:
+    """Keep commit-claim jobs single-upload and receipt jobs cache-read-only.
+
+    Upstream's commit-claim trust boundary lets a builder upload exactly
+    its commit artifact (nothing else leaves the job), and its
+    stage-receipt jobs run ``cache-mode: read`` so no builder-side cache
+    write can poison the controller weeks later.  The fork's workflow
+    carries an artifact-sizes telemetry upload in the anchored build
+    steps commit jobs reuse, and its receipt jobs predate the cache-mode
+    pin.  Drop the telemetry step wherever it sits and pin the receipt
+    jobs; fail closed on any other cache-mode value.
+    """
+    rel = ".github/workflows/desktop-bundled-release.yml"
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().splitlines(keepends=True)
+    out: list[str] = []
+    changed = False
+    index = 0
+    while index < len(lines):
+        header = re.match(r"^(\s*)- name: Upload artifact sizes\s*$", lines[index].rstrip("\n"))
+        if header is None:
+            out.append(lines[index])
+            index += 1
+            continue
+        indent = len(header.group(1))
+        index += 1
+        while index < len(lines):
+            nxt = lines[index]
+            if nxt.strip() and len(nxt) - len(nxt.lstrip(" ")) <= indent:
+                break
+            index += 1
+        changed = True
+    lines = out
+    lines = _pin_stage_receipt_cache_mode(lines, rel)
+    result_text = "".join(lines)
+    with open(path, encoding="utf-8") as fh:
+        if fh.read() == result_text:
+            return []
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(result_text)
+    return [rel] if changed or result_text else []
+
+
+def _pin_stage_receipt_cache_mode(lines: list[str], rel: str) -> list[str]:
+    """Insert ``cache-mode: read`` into each stage-receipt job lacking it."""
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        header = re.match(r"^  (stage-receipt-[a-z0-9-]+):\s*$", lines[index].rstrip("\n"))
+        if header is None:
+            out.append(lines[index])
+            index += 1
+            continue
+        job = header.group(1)
+        start = index
+        index += 1
+        while index < len(lines) and not re.match(r"^  [A-Za-z0-9_-]+:\s*$", lines[index].rstrip("\n")):
+            index += 1
+        block = lines[start:index]
+        if any(re.match(r"^    cache-mode:\s*read\s*$", line.rstrip("\n")) for line in block):
+            out.extend(block)
+            continue
+        if any(re.match(r"^    cache-mode:", line) for line in block):
+            raise ValueError(
+                f"{rel} job {job} carries a cache-mode other than read; "
+                "re-derive the pin instead of overwriting it.")
+        env_at = next((i for i, line in enumerate(block)
+                       if re.match(r"^    environment:", line)), None)
+        if env_at is None:
+            raise ValueError(
+                f"{rel} job {job} has no environment line to anchor the "
+                "cache-mode pin; re-derive the pin against its current shape.")
+        block.insert(env_at + 1, "    cache-mode: read\n")
+        out.extend(block)
+    return out
+
+
+def _reconcile_native_chromium_deferral(dst: str) -> list[str]:
+    """Defer chromium to first use on every target, as upstream bundles do.
+
+    The fork's native bundler left chromium out only on macOS (where the
+    Squirrel updater cannot fetch the 1 GiB zip); upstream defers it on
+    every target because the browser tool installs it on first use.  The
+    bundle-size contract the candidate tests assert is upstream's.
+    """
+    rel = "scripts/bundles/native.py"
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    new = "    left_out = _FIRST_USE_ON_MACOS\n"
+    if new in text:
+        return []
+    old = '    left_out = _FIRST_USE_ON_MACOS if target.startswith("darwin-") else frozenset()\n'
+    if text.count(old) != 1:
+        raise ValueError(
+            f"{rel} carries neither the all-targets nor the macOS-only "
+            "chromium deferral; re-derive the anchor against upstream's "
+            "current _bundle_package_names instead of guessing.")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text.replace(old, new, 1))
+    return [rel]
 
 
 def _reconcile_validate_installed_ld_paths(dst: str) -> list[str]:
@@ -8084,6 +8504,136 @@ _CHANNEL_SEAM_SURFACES = (
 
 class ChannelStoreSeamAnchorError(ValueError):
     """The channel plane moved, so the fork's store selection could not be re-applied."""
+
+
+def _reconcile_handoff_env_pins_after_replay(dst: str) -> list[str]:
+    """Re-pin ``RELEASE_HANDOFF_STORE`` after the divergence replay.
+
+    The handoff plane rule runs before the replay, and the replay's
+    fork-preferred hunks restore the fork workflow env blocks -- which
+    carry the channel pin and a comment explaining why handoff reads
+    follow the R2 default, but no handoff pin.  Without the pin a run
+    resolves its store from a stale bucket variable while its legs
+    staged to GitHub draft assets.  Rewrite the fork env shape to the
+    pinned form; fail closed on any other shape.
+    """
+    edits = {
+        ".github/workflows/desktop-bundled-release.yml": (
+            "  RELEASE_CHANNEL_STORE: github\n"
+            "  # The handoff plane (each leg's packages, blockmaps and receipts) uses the\n"
+            "  # default R2 store. A GitHub-Releases handoff 404s on asset upload and leaves\n"
+            "  # releases with zero assets.\n"
+            "  RELEASE_CLAIM_TAG: ${{ inputs.claim-tag }}\n",
+            "  RELEASE_CHANNEL_STORE: github\n"
+            "  RELEASE_HANDOFF_STORE: github\n"
+            "  RELEASE_CLAIM_TAG: ${{ inputs.claim-tag }}\n",
+        ),
+        ".github/workflows/desktop-bundle-smoke.yml": (
+            "  RELEASE_CHANNEL_STORE: github\n"
+            "  # Handoff reads use the default R2 store, the same plane the release legs write.\n",
+            "  RELEASE_CHANNEL_STORE: github\n"
+            "  RELEASE_HANDOFF_STORE: github\n",
+        ),
+    }
+    fixed: list[str] = []
+    for rel, (old, new) in edits.items():
+        path = os.path.join(dst, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        if new in text:
+            continue
+        if text.count(old) != 1:
+            raise ValueError(
+                f"{rel} carries neither the pinned handoff env block nor "
+                "its fork predecessor; re-derive the pin against the "
+                "current workflow env instead of guessing.")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text.replace(old, new, 1))
+        fixed.append(rel)
+    # Draft release assets are not public: every bundled job that runs the
+    # handoff needs the runner token in its job env, and the smoke fetch
+    # names no public origin.  The pre-replay handoff edits add both, and
+    # the replay's fork-preferred hunks restore the fork jobs without
+    # them -- re-apply the two shapes the fork copies lack.
+    bundled_rel = ".github/workflows/desktop-bundled-release.yml"
+    bundled_path = os.path.join(dst, bundled_rel)
+    if os.path.isfile(bundled_path):
+        with open(bundled_path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines(keepends=True)
+        updated = _pin_handoff_job_tokens(lines, bundled_rel)
+        if updated != lines:
+            with open(bundled_path, "w", encoding="utf-8") as fh:
+                fh.write("".join(updated))
+            if bundled_rel not in fixed:
+                fixed.append(bundled_rel)
+    smoke_rel = ".github/workflows/desktop-bundle-smoke.yml"
+    smoke_path = os.path.join(dst, smoke_rel)
+    if os.path.isfile(smoke_path):
+        with open(smoke_path, encoding="utf-8") as fh:
+            text = fh.read()
+        fetched = "scripts.releases.handoff fetch --public-base \"$PUBLIC_BASE\" "
+        if fetched in text:
+            text = text.replace(
+                fetched, "scripts.releases.handoff fetch ", 1)
+            with open(smoke_path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            if smoke_rel not in fixed:
+                fixed.append(smoke_rel)
+    return fixed
+
+
+def _pin_handoff_job_tokens(lines: list[str], rel: str) -> list[str]:
+    """Insert ``GH_TOKEN`` into the env of bundled jobs that run the handoff."""
+    out: list[str] = []
+    index = 0
+    in_jobs = False
+    while index < len(lines):
+        if re.match(r"^jobs:\s*$", lines[index].rstrip("\n")):
+            in_jobs = True
+            out.append(lines[index])
+            index += 1
+            continue
+        if in_jobs and re.match(r"^[A-Za-z0-9_-]+:", lines[index]):
+            in_jobs = False
+        header = re.match(r"^  ([a-z0-9-]+):\s*$", lines[index].rstrip("\n")) \
+            if in_jobs else None
+        if header is None:
+            out.append(lines[index])
+            index += 1
+            continue
+        start = index
+        index += 1
+        while index < len(lines) \
+                and not re.match(r"^  [A-Za-z0-9_-]+:\s*$", lines[index].rstrip("\n")):
+            index += 1
+        block = lines[start:index]
+
+        def _runs_handoff(line: str) -> bool:
+            stripped = line.strip()
+            return "scripts.releases.handoff" in stripped \
+                and not stripped.startswith("#") \
+                and ("python -m " in stripped or stripped.startswith("- run:"))
+
+        # Stage-commit jobs run the handoff through the shared
+        # ``*stage-commit-steps`` anchor, so their own block names no
+        # invocation; the job name is the tell.
+        if not any(_runs_handoff(line) for line in block) \
+                and not header.group(1).startswith("stage-commit-"):
+            out.extend(block)
+            continue
+        if any(re.match(r"^      GH_TOKEN:", line) for line in block):
+            out.extend(block)
+            continue
+        env_at = next((i for i, line in enumerate(block)
+                       if re.match(r"^    env:(\s|&|$)", line.rstrip("\n"))), None)
+        if env_at is None:
+            block[1:1] = ["    env:\n", "      GH_TOKEN: ${{ github.token }}\n"]
+        else:
+            block.insert(env_at + 1, "      GH_TOKEN: ${{ github.token }}\n")
+        out.extend(block)
+    return out
 
 
 def _reconcile_channel_store_selection(dst: str) -> list[str]:
@@ -12067,6 +12617,64 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("def public_artifact_path(", "class OutsideArchive"),
         ("def _wait_for_retry(",),
     ),
+    # Upstream rebuilt the installed-proof env into build_validation_env
+    # with process-tree teardown helpers; the fork's short copy predates
+    # the rebuild, so a clean replay takes the stale fork file whole.
+    # The fork's only non-brand divergence is two LD_LIBRARY_PATH
+    # entries, re-applied after the replay (see
+    # _reconcile_validate_installed_ld_paths).
+    "scripts/termux/validate_installed.py": (
+        ("def build_validation_env", "def _wait_processes_gone", "def proof_home_dir"),
+        ("def stop_child_tree(", "def validate_update_refusal("),
+        ("def build_validation_env",),
+    ),
+    # The install-e2e leg workflows are upstream's leg_retry shape since the
+    # fold to one retrying step; the fork's copies predate it and carry a
+    # bootstrap_skip guard whose producer the candidate's tests/install
+    # scripts do not have.  A clean replay keeps the stale fork copies whole
+    # (upstream did not change them since the baseline), so the branded
+    # shape is claimed whole-file here instead of only on conflict hunks.
+    ".github/workflows/install-e2e-macos-run.yml": (
+        ("leg_retry.py", "--phase stage --phase install --phase update --",
+         "NASTECH_E2E_WORKROOT"),
+        ("steps.install.outputs.bootstrap_skip != 'unavailable'",),
+        ("leg_retry.py", "NASTECH_E2E_WORKROOT"),
+    ),
+    ".github/workflows/install-e2e-windows-run.yml": (
+        ("leg_retry.py", "--phase verify-stamp", "NASTECH_E2E_WORKROOT"),
+        ("steps.install.outputs.bootstrap_skip != 'unavailable'",),
+        ("leg_retry.py",),
+    ),
+    ".github/workflows/install-e2e-run.yml": (
+        ("leg_retry.py", "psutil==7.2.2"),
+        ("Run install + update E2E",),
+        ("leg_retry.py",),
+    ),
+    # Per-journey matrix jobs (one runner per journey file) replaced the
+    # single serial install-update job; the fork's budgets for the serial
+    # shape are re-applied on the new shape by _reconcile_ci_runner_budgets.
+    ".github/workflows/windows-install-update-e2e.yml": (
+        ("name: Plan Windows install + update journeys", "matrix.shard"),
+        ("NASTECH_TEST_WORKERS: '4'",),
+        ("name: Plan Windows install + update journeys",),
+    ),
+    # The OS lanes split into per-OS jobs (os-tests-win-arm64 separated so
+    # non-ARM64 PRs skip it); the fork's sliced copy predates the split and
+    # its file-timeout insertion is re-applied by _reconcile_ci_runner_budgets.
+    ".github/workflows/tests-os.yml": (
+        ("os-tests-win-arm64:", "matrix.workers"),
+        ("NASTECH_TEST_SLICE",),
+        ("os-tests-win-arm64:",),
+    ),
+    # The smoke test's release-store form is engine-converted from
+    # upstream's R2-fixture form by the handoff plane edits; a clean
+    # replay against the fork's older test would silently restore the
+    # R2-fixture version the converted workflows no longer satisfy.
+    "tests/ci/test_desktop_bundle_smoke.py": (
+        ("def handoff_env(",),
+        ("def transport_env(",),
+        ("def handoff_env(",),
+    ),
 }
 
 
@@ -12083,6 +12691,16 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
     ".github/workflows/e2e-desktop-core.yml": (
         "Desktop core E2E (Linux", "Desktop core E2E (Linux"),
     "scripts/releases/r2.py": ("def signed_request(", "def signed_request("),
+    "scripts/termux/validate_installed.py": (
+        "def build_validation_env(", "def validate_update_refusal("),
+    ".github/workflows/install-e2e-macos-run.yml": ("leg_retry.py", "bootstrap_skip"),
+    ".github/workflows/install-e2e-windows-run.yml": ("leg_retry.py", "bootstrap_skip"),
+    ".github/workflows/install-e2e-run.yml": ("leg_retry.py", "Run install + update E2E"),
+    ".github/workflows/windows-install-update-e2e.yml": (
+        "Plan Windows install + update journeys", "NASTECH_TEST_WORKERS"),
+    ".github/workflows/tests-os.yml": ("os-tests-win-arm64:", "NASTECH_TEST_SLICE:"),
+    "tests/ci/test_desktop_bundle_smoke.py": (
+        "def handoff_env(", "def transport_env("),
     "tests/scripts/test_release_r2.py": ("r2_server", "r2_server"),
     "scripts/releases/job_groups.py": ("JOB_GROUPS", "JOB_GROUPS"),
     "scripts/bundles/payload.py": ("INERT_SNAPSHOT_DIRS", "INERT_SNAPSHOT_DIRS"),
@@ -14715,10 +15333,6 @@ def reconcile_tree(
         result.total += 1
         if rel not in result.fixed:
             result.fixed.append(rel)
-    for rel in _reconcile_desktop_overview_link_expectation(dst):
-        result.total += 1
-        if rel not in result.fixed:
-            result.fixed.append(rel)
     for rel in _reconcile_floating_promise_sites(dst):
         result.total += 1
         result.fixed.append(rel)
@@ -14860,6 +15474,13 @@ def reconcile_tree(
     for rel in _reconcile_domains(dst):
         result.total += 1
         result.fixed.append(rel)
+    # AFTER _reconcile_domains: the domain pass turns the fixture URL into
+    # the Pages form while the escaped expectation only gains the host, so
+    # the overview expectation can only be aligned after it.
+    for rel in _reconcile_desktop_overview_link_expectation(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
     # AFTER _reconcile_domains: that stage is what turns upstream's
     # .com hosts into *.nastechresearch.github.io, so only it can make the
     # dead default endpoints visible here.  Both are idempotent -- the dead
@@ -15116,6 +15737,18 @@ def reconcile_tree(
         for rel in _reconcile_pnpm_deps_hash(dst):
             if rel not in result.fixed:
                 result.fixed.append(rel)
+    # The replay's fork-preferred hunks restore fork workflow env blocks
+    # without the handoff pin the pre-replay rules added; re-pin here, and
+    # re-apply the channel seam for the same reason (idempotent on the
+    # surfaces the replay did not touch).
+    for rel in _reconcile_handoff_env_pins_after_replay(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_channel_store_selection(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
     # One cross-plane fix after the replay: upstream changed the canary tag
     # authority the fork's R2 pruner imports.  Guarded; it raises on drift
     # instead of writing an unchecked tree.
@@ -15134,6 +15767,33 @@ def reconcile_tree(
     # LD_LIBRARY_PATH entries ride again after it (see
     # _reconcile_validate_installed_ld_paths).
     for rel in _reconcile_validate_installed_ld_paths(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    # The replay can union fork and upstream input passing for the same
+    # reusable-call input into one with: block; dedupe identical repeats
+    # before the strict YAML reader in the release tests ever sees them.
+    for rel in _reconcile_workflow_with_duplicates(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_e2e_manual_only_triggers(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_kanban_worker_argv_sorted_expectation(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_codeql_trusted_pins(dst, upstream_src, rules):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_commit_claim_trust_boundary(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_native_chromium_deferral(dst):
         result.total += 1
         if rel not in result.fixed:
             result.fixed.append(rel)
@@ -16947,6 +17607,8 @@ def _reconcile_signing_gated_workflow(dst: str) -> bool:
 
 
 _LANES_DEFAULT = "DEFAULT = frozenset(lane.name for lane in LANES if lane.default)\n"
+_LANES_CANARY = 'CANARY = frozenset(NAMES) - {"upgrade", "termux"}\n'
+_LANES_CANARY_FORK = 'CANARY = frozenset(NAMES) - {"upgrade"}\n'
 _LANES_DEFAULT_MARK = "# NasTech: every lane this fork can ship is on, signing or not."
 _LANES_DEFAULT_FORK = (
     _LANES_DEFAULT_MARK + "\n"
@@ -17008,6 +17670,11 @@ def _reconcile_signing_gated_defaults(dst: str) -> bool:
     before = text
     text = _sgl_sub(text, _LANES_DEFAULT, _LANES_DEFAULT_FORK,
                     rel=_LANES_MODULE, done=_LANES_DEFAULT_MARK)
+    # Termux is on by default on this fork (see _LANES_DEFAULT_FORK), so the
+    # canary set keeps it too: upstream's opt-in exclusion would silently
+    # drop the Termux APT channel from every canary publication.
+    text = _sgl_sub(text, _LANES_CANARY, _LANES_CANARY_FORK,
+                    rel=_LANES_MODULE, done=_LANES_CANARY_FORK)
     if text != before:
         _sgl_write(dst, _LANES_MODULE, text)
     return text != before
@@ -17551,7 +18218,7 @@ _RELEASE_ENTRYPOINT_TESTS_EDITS = (
 
 
 _STABLE_RELEASE_GRAPH_TESTS = "tests/ci/test_stable_release_graph.py"
-_STABLE_RELEASE_GRAPH_TESTS_MARK = '["with"]["skip-signed"] == "true", name'
+_STABLE_RELEASE_GRAPH_TESTS_MARK = "# NasTech ships Termux by default (see lanes.DEFAULT), so only the diagnostic"
 _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
     (
         r'''    store_off = "${{ !fromJSON(needs.admit.outputs.lanes)['windows-store'] }}"
@@ -17569,7 +18236,44 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
     for name in ("candidates-win32-arm64", "candidates-win32-x64", "candidates-win32-bundle"):
         assert jobs[name]["with"]["skip-store"] == store_off, name
 ''',
+    ),    (
+        r'''    termux_jobs = {"candidates-termux", "termux-checks"}
+    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
+    policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
+                   if ("canary" in policies) != ("stable" in policies)}
+    assert {job for job in canary if canary[job] != stable_all[job]} == policy_diff | upgrade | termux_jobs
+    # Diagnostic Linux runs on canaries even though a default stable claim leaves it out, while
+    # Termux remains opt-in via --with termux.
+    assert {job for job, runs in canary.items() if not runs} == (
+        {"publish-bundles", "publish-commit"} | upgrade | termux_jobs
+    )
+    for linux_job in ("candidates-linux-x64", "candidates-linux-arm64"):
+        assert canary[linux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[linux_job], linux_job
+    canary_with_termux = lane_set.jobs_to_run(lane_set.select(policy="canary", with_=["termux"]), "canary")
+    for termux_job in termux_jobs:
+        assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job
+        assert canary_with_termux[termux_job], termux_job
+''',
+        r'''    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
+    policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
+                   if ("canary" in policies) != ("stable" in policies)}
+    assert {job for job in canary if canary[job] != stable_all[job]} == policy_diff | upgrade
+    # Every other build and test job runs: Termux and diagnostic Linux included, which a default claim
+    # leaves out, and install-e2e, which updates released stable tags to the canary commit.
+    assert {job for job, runs in canary.items() if not runs} == {"publish-bundles", "publish-commit"} | upgrade
+    # NasTech ships Termux by default (see lanes.DEFAULT), so only the diagnostic
+    # Linux lanes are opted out of a default stable claim.
+    for opted_out in ("candidates-linux-x64", "candidates-linux-arm64"):
+        assert canary[opted_out] and not lane_set.jobs_to_run(lane_set.DEFAULT)[opted_out], opted_out
+''',
     ),
+    (
+        r'''    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade", "termux"}
+''',
+        r'''    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade"}
+''',
+    ),
+
 )
 
 _RELEASE_ENTRYPOINT = "scripts/releases/entrypoint.py"
@@ -17582,7 +18286,21 @@ _STABLE_RELEASE_TESTS_MARK = "DESKTOP_SIGNED = frozenset("
 _RELEASE_ENTRYPOINT_TESTS = "tests/scripts/test_release_entrypoint.py"
 _RELEASE_ENTRYPOINT_TESTS_MARK = 'assert "Not tested: smoke, upgrade" in text'
 
+# Upstream retired builds-table with the direct-tag publishers; this fork
+# still renders its builds page from that job, so it stays off the retired list.
+_TAG_ADMISSION_TESTS = "tests/ci/test_desktop_release_tag_admission.py"
+_TAG_ADMISSION_TESTS_MARK = '"builds-pending"):'
+_TAG_ADMISSION_TESTS_EDITS = (
+    (
+        '    for retired in ("publish-win32-updater", "publish-darwin-updater", "publish-canary",\n'
+        '                    "builds-pending", "builds-table"):\n',
+        '    for retired in ("publish-win32-updater", "publish-darwin-updater", "publish-canary",\n'
+        '                    "builds-pending"):\n',
+    ),
+)
+
 _FORK_LANE_RELEASE = (
+    (_TAG_ADMISSION_TESTS, _TAG_ADMISSION_TESTS_MARK, _TAG_ADMISSION_TESTS_EDITS),
     (_RELEASE_ENTRYPOINT, _RELEASE_ENTRYPOINT_MARK, _RELEASE_ENTRYPOINT_EDITS),
     (_RELEASE_LANES_TESTS, _RELEASE_LANES_TESTS_MARK, _RELEASE_LANES_TESTS_EDITS),
     (_RELEASE_CHANNELS_TESTS, _RELEASE_CHANNELS_TESTS_MARK, _RELEASE_CHANNELS_TESTS_EDITS),

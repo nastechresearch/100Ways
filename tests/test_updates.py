@@ -53,7 +53,10 @@ from hundredways.updates import (
     _ENDPOINT_PIN_MARK,
     _GUEST_IDENTITY_TESTS,
     _HARDENED_PREPARE_SCRIPT,
+    _LANES_DEFAULT,
     _LANES_DEFAULT_FORK,
+    _TAG_ADMISSION_TESTS,
+    _TAG_ADMISSION_TESTS_EDITS,
     _RELEASE_CHANNELS_TESTS,
     _RELEASE_CHANNELS_TESTS_EDITS,
     _RELEASE_ENTRYPOINT,
@@ -97,9 +100,17 @@ from hundredways.updates import (
     _reconcile_pm_wire_write_resilience,
     _reconcile_pnpm_lock_final_sync,
     _reconcile_shared_named_export_order,
+    _reconcile_signing_gated_defaults,
     _reconcile_ui_tui_import_order,
     _reconcile_desktop_import_order,
     _reconcile_desktop_overview_link_expectation,
+    _reconcile_workflow_with_duplicates,
+    _reconcile_e2e_manual_only_triggers,
+    _reconcile_kanban_worker_argv_sorted_expectation,
+    _reconcile_codeql_trusted_pins,
+    _reconcile_handoff_env_pins_after_replay,
+    _reconcile_commit_claim_trust_boundary,
+    _reconcile_native_chromium_deferral,
     _sort_brand_import_statements,
     _sort_brand_named_export_blocks,
     _sort_brand_named_import_blocks,
@@ -578,31 +589,29 @@ def test_ci_runner_budgets_normalize_free_runner_timeouts(tmp_path):
     wf.mkdir(parents=True)
     (wf / "tests-os.yml").write_text(
         "jobs:\n"
-        "    env:\n"
-        "          NASTECH_TEST_WORKERS: ${{ matrix.marker == 'windows' && '16' || '' }}\n"
-        "          NASTECH_TEST_SLICE: ${{ matrix.slice || '' }}\n"
-        "        include:\n"
-        "          - name: Windows-only tests\n"
-        "            runner: windows-latest\n"
-        "            marker: windows\n"
-        "          - name: Windows-only tests (arm64, 1/2)\n"
-        "            runner: windows-11-arm\n"
-        "            marker: windows\n"
-        "            timeout: 60\n"
-        "            slice: 1/2\n",
+        "  os-tests:\n"
+        "    steps:\n"
+        "      - name: Run ${{ matrix.marker }} tests\n"
+        "        env:\n"
+        "          NASTECH_TEST_WORKERS: ${{ matrix.workers }}\n"
+        "  os-tests-win-arm64:\n"
+        "    steps:\n"
+        "      - name: Run windows tests\n"
+        "        env:\n"
+        "          NASTECH_TEST_WORKERS: '16'\n",
         encoding="utf-8",
     )
     (wf / "windows-install-update-e2e.yml").write_text(
         "jobs:\n"
         "  install-update:\n"
-        "    # A typical run is ~17 min; one slow runner took 28 min for the same work "
-        "(run 36295230146).\n"
-        "    timeout-minutes: 75\n"
+        "    runs-on: windows-latest\n"
+        "    timeout-minutes: 45\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        shard: ${{ fromJSON(needs.plan.outputs.shards) }}\n"
         "    steps:\n"
         "      - uses: x\n"
-        "          # One journey per file, all in parallel (each is mostly network + subprocess "
-        "wait).\n"
-        "          NASTECH_TEST_WORKERS: '6'\n",
+        "          NASTECH_TEST_FILE_TIMEOUT: '2400'\n",
         encoding="utf-8",
     )
     machine = candidate / "tests" / "e2e" / "core" / "windows_update" / "_machine.py"
@@ -622,13 +631,13 @@ def test_ci_runner_budgets_normalize_free_runner_timeouts(tmp_path):
         "tests/e2e/core/windows_update/_machine.py",
     }
     os_yml = (wf / "tests-os.yml").read_text(encoding="utf-8")
-    # The Windows rows keep upstream's own budgets; only the per-file cap grows.
-    assert "            timeout: 45\n" not in os_yml
-    assert "            timeout: 60\n" in os_yml  # arm64 row untouched
-    assert "          NASTECH_TEST_FILE_TIMEOUT: '900'\n" in os_yml
+    # Both OS run steps gain the per-file cap; their workers lines stay put.
+    assert os_yml.count("NASTECH_TEST_FILE_TIMEOUT: '900'") == 2
+    assert "NASTECH_TEST_WORKERS: ${{ matrix.workers }}\n" in os_yml
+    assert "NASTECH_TEST_WORKERS: '16'\n" in os_yml
     install = (wf / "windows-install-update-e2e.yml").read_text(encoding="utf-8")
-    assert "    timeout-minutes: 120\n" in install
-    assert "          NASTECH_TEST_WORKERS: '4'\n" in install
+    assert "    timeout-minutes: 90\n" in install
+    assert "NASTECH_TEST_FILE_TIMEOUT: '3600'" in install
     # The injected fork-authored comments must not carry the upstream brand:
     # the hardened weekly gate (``audit_first_party_brand`` +
     # ``audit_branding_fixed_point``) rejects any leftover ``hermes``/``nous``
@@ -636,8 +645,7 @@ def test_ci_runner_budgets_normalize_free_runner_timeouts(tmp_path):
     lowered = install.lower()
     assert "hermes" not in install.lower()
     assert "nousresearch" not in lowered
-    assert "Upstream runs this on a 32-core windows-latest image" in install
-    assert "Upstream runs 6 on a 32-core host" in install
+    assert "Upstream measures the longest journey at ~18 min on 4 vCPU" in install
     assert "INSTALL_TIMEOUT = 3000.0\nUPDATE_TIMEOUT = 2400.0\n" in machine.read_text(
         encoding="utf-8"
     )
@@ -668,8 +676,7 @@ def test_ci_runner_budgets_inserts_file_timeout_when_e2e_job_already_sets_it(tmp
         "      - name: Run ${{ matrix.marker }} tests\n"
         "        run: scripts/run_tests.sh\n"
         "        env:\n"
-        "          NASTECH_TEST_WORKERS: ${{ matrix.marker == 'windows' && '4' || '2' }}\n"
-        "          NASTECH_TEST_SLICE: ${{ matrix.slice || '' }}\n"
+        "          NASTECH_TEST_WORKERS: ${{ matrix.workers }}\n"
         "  e2e-windows:\n"
         "    steps:\n"
         "      - name: Run Windows E2E suite\n"
@@ -685,11 +692,9 @@ def test_ci_runner_budgets_inserts_file_timeout_when_e2e_job_already_sets_it(tmp
     # Both the os-tests insertion and the pre-existing e2e-windows value.
     assert text.count("NASTECH_TEST_FILE_TIMEOUT: '900'") == 2
     os_env = (
-        "          NASTECH_TEST_SLICE: ${{ matrix.slice || '' }}\n"
-        "          # e2e-windows already runs NASTECH_TEST_FILE_TIMEOUT=900 on the\n"
-        "          # same 4-core image; the Windows-only row needs the same headroom\n"
-        "          # (its desktop-update hand-off file was killed at the 300 s\n"
-        "          # default). Harmless for the macOS rows.\n"
+        "          NASTECH_TEST_WORKERS: ${{ matrix.workers }}\n"
+        "          # Free 4-core runner: the desktop-update hand-off file needs\n"
+        "          # the same 900 s per-file cap e2e-windows already uses.\n"
         "          NASTECH_TEST_FILE_TIMEOUT: '900'\n"
     )
     assert os_env in text
@@ -9026,6 +9031,7 @@ def test_suite_pin_reconciles_are_registered_in_reconcile_tree(tmp_path):
 # --- fork-lane release surface --------------------------------------------
 
 _FORK_LANE_EDITS = (
+    (_TAG_ADMISSION_TESTS, _TAG_ADMISSION_TESTS_EDITS),
     (_RELEASE_ENTRYPOINT, _RELEASE_ENTRYPOINT_EDITS),
     (_RELEASE_LANES_TESTS, _RELEASE_LANES_TESTS_EDITS),
     (_RELEASE_CHANNELS_TESTS, _RELEASE_CHANNELS_TESTS_EDITS),
@@ -9194,6 +9200,21 @@ def test_fork_lane_release_default_set_and_its_test_agree(tmp_path):
     assert added == {"termux"}
     assert "termux" not in test_names
     assert fork_opt_in == set()
+
+
+def test_signing_gated_defaults_keep_termux_on_the_canary_set(tmp_path):
+    """Upstream leaves Termux opt-in on canaries; this fork ships it by default."""
+    lanes = tmp_path / "scripts" / "releases" / "lanes.py"
+    lanes.parent.mkdir(parents=True)
+    lanes.write_text(
+        _LANES_DEFAULT
+        + 'CANARY = frozenset(NAMES) - {"upgrade", "termux"}\n',
+        encoding="utf-8",
+    )
+    assert _reconcile_signing_gated_defaults(str(tmp_path)) is True
+    text = lanes.read_text(encoding="utf-8")
+    assert 'CANARY = frozenset(NAMES) - {"upgrade"}\n' in text
+    assert _reconcile_signing_gated_defaults(str(tmp_path)) is False
 
 
 @pytest.mark.parametrize("drop", [1, 4])
@@ -13883,6 +13904,233 @@ def test_import_sorter_skips_from_less_import_lines_without_stalling():
     assert _sort_brand_import_statements(updated) == updated
 
 
+def test_named_import_blocks_sort_by_local_name():
+    """Perfectionist sorts named imports by the local binding name.
+
+    ``setWorkspaceScope as publishWorkspaceScope`` orders by its alias, not
+    its imported name -- the alias is what the lint error names.
+    """
+    text = (
+        "import {\n"
+        "  setWorkspaceOwnerLabel,\n"
+        "  setWorkspaceScope as publishWorkspaceScope,\n"
+        "} from '@/components/pane-shell/workspace-scope'\n"
+    )
+    updated = _sort_brand_named_import_blocks(text)
+    assert updated.index("publishWorkspaceScope") < updated.index("setWorkspaceOwnerLabel")
+    assert _sort_brand_named_import_blocks(updated) == updated
+
+
+def test_workflow_with_duplicates_dedupe_identical_and_fail_on_differing(tmp_path):
+    """A replay-unioned duplicate input dies; a genuine conflict stops the sync."""
+    rel = ".github/workflows/stable-release.yml"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "jobs:\n"
+        "  candidates:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      skip-signed: true\n"
+        "      tag: ${{ needs.admit.outputs.tag }}\n"
+        "      skip-tests: true\n"
+        "      skip-signed: true\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_workflow_with_duplicates(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert text.count("skip-signed: true") == 1
+    assert _reconcile_workflow_with_duplicates(str(tmp_path)) == []
+    path.write_text(
+        "jobs:\n"
+        "  candidates:\n"
+        "    with:\n"
+        "      skip-signed: true\n"
+        "      skip-signed: ${{ inputs.lane }}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="differing"):
+        _reconcile_workflow_with_duplicates(str(tmp_path))
+
+
+def test_canary_e2e_manual_only_strips_workflow_run_trigger(tmp_path):
+    """Canary E2E is manual-only upstream; the chained trigger must not survive."""
+    rel = ".github/workflows/canary-e2e.yml"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "on:\n"
+        "  workflow_run:\n"
+        "    workflows: ['Canary Release']\n"
+        "    types: [completed]\n"
+        "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      commit:\n"
+        "        default: ''\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_e2e_manual_only_triggers(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "workflow_run:" not in text and "workflow_dispatch:" in text
+    assert _reconcile_e2e_manual_only_triggers(str(tmp_path)) == []
+
+
+def test_kanban_worker_argv_sorted_expectation_is_repaired(tmp_path):
+    """sorted() can never equal a bootstrap-first literal; accept only the sorted form."""
+    rel = "tests/nastech_cli/test_kanban_worker_argv.py"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        'assert sorted(p.name for p in workspace.iterdir()) == ["nastech_bootstrap.py", "inspect.py"]\n',
+        encoding="utf-8",
+    )
+    assert _reconcile_kanban_worker_argv_sorted_expectation(str(tmp_path)) == [rel]
+    assert '== ["inspect.py", "nastech_bootstrap.py"]' in path.read_text(encoding="utf-8")
+    assert _reconcile_kanban_worker_argv_sorted_expectation(str(tmp_path)) == []
+
+
+def test_codeql_trusted_pins_repin_branding_only_changes(tmp_path):
+    """A branded body re-pins; a genuinely diverged body stops the sync."""
+    import hashlib
+
+    def stub_hash(source: str, name: str) -> str:
+        node = next(n for n in ast.walk(ast.parse(source))
+                    if getattr(n, "name", None) == name)
+        return hashlib.sha256(ast.dump(node).encode()).hexdigest()
+
+    upstream_body = "def get_profile_dir(name):\n    return hermes_home() / name\n"
+    pin = stub_hash(upstream_body, "get_profile_dir")
+
+    def tree(root: Path, body: str) -> Path:
+        mod = root / "nastech_cli" / "profiles.py"
+        mod.parent.mkdir(parents=True, exist_ok=True)
+        mod.write_text(body, encoding="utf-8")
+        return mod
+
+    candidate = tmp_path / "candidate"
+    upstream = tmp_path / "upstream"
+    tree(candidate, "def get_profile_dir(name):\n    return nastech_home() / name\n")
+    up_mod = upstream / "hermes_cli" / "profiles.py"
+    up_mod.parent.mkdir(parents=True, exist_ok=True)
+    up_mod.write_text(upstream_body, encoding="utf-8")
+    checker = candidate / "scripts" / "ci" / "check_codeql_trusted_functions.py"
+    checker.parent.mkdir(parents=True, exist_ok=True)
+    checker.write_text(
+        "import ast, hashlib\n"
+        "def code_hash(source, name):\n"
+        "    for node in ast.walk(ast.parse(source)):\n"
+        "        if getattr(node, 'name', None) == name:\n"
+        "            return hashlib.sha256(ast.dump(node).encode()).hexdigest()\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+    pin_path = candidate / ".github" / "codeql" / "trusted-functions.json"
+    pin_path.parent.mkdir(parents=True, exist_ok=True)
+    pin_path.write_text(json.dumps(
+        {"trusted": [{"file": "nastech_cli/profiles.py", "name": "get_profile_dir",
+                      "trusted_for": "x", "sha256": pin}]}), encoding="utf-8")
+
+    assert _reconcile_codeql_trusted_pins(
+        str(candidate), str(upstream), BrandingRules()) == [
+        ".github/codeql/trusted-functions.json"]
+    assert json.loads(pin_path.read_text(encoding="utf-8"))["trusted"][0]["sha256"] != pin
+    assert _reconcile_codeql_trusted_pins(
+        str(candidate), str(upstream), BrandingRules()) == []
+
+    tree(candidate, "def get_profile_dir(name):\n    return evil_home() / name\n")
+    pin_path.write_text(json.dumps(
+        {"trusted": [{"file": "nastech_cli/profiles.py", "name": "get_profile_dir",
+                      "trusted_for": "x", "sha256": pin}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="not the branded form"):
+        _reconcile_codeql_trusted_pins(str(candidate), str(upstream), BrandingRules())
+
+
+def test_commit_claim_trust_boundary_strips_sizes_and_pins_receipt_cache(tmp_path):
+    """Commit jobs upload only their claim artifact; receipt jobs never write cache."""
+    rel = ".github/workflows/desktop-bundled-release.yml"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "jobs:\n"
+        "  build-darwin-arm64-commit:\n"
+        "    steps:\n"
+        "      - name: Upload artifact sizes\n"
+        "        uses: actions/upload-artifact@v7\n"
+        "        with:\n"
+        "          name: sizes\n"
+        "      - name: Upload commit claim artifacts for staging\n"
+        "        id: commit_artifact\n"
+        "        uses: actions/upload-artifact@v7\n"
+        "  stage-receipt-darwin-arm64:\n"
+        "    environment: release-signing\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v7\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_commit_claim_trust_boundary(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "Upload artifact sizes" not in text
+    assert "    cache-mode: read\n" in text
+    assert _reconcile_commit_claim_trust_boundary(str(tmp_path)) == []
+
+
+def test_native_chromium_deferral_applies_on_all_targets(tmp_path):
+    """Chromium stays out of every bundle until first use, not only on macOS."""
+    rel = "scripts/bundles/native.py"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '_FIRST_USE_ON_MACOS = frozenset({"chromium"})\n'
+        '    left_out = _FIRST_USE_ON_MACOS if target.startswith("darwin-") else frozenset()\n',
+        encoding="utf-8",
+    )
+    assert _reconcile_native_chromium_deferral(str(tmp_path)) == [rel]
+    assert "left_out = _FIRST_USE_ON_MACOS\n" in path.read_text(encoding="utf-8")
+    assert _reconcile_native_chromium_deferral(str(tmp_path)) == []
+
+
+def test_handoff_env_pins_after_replay_restore_fork_env_blocks(tmp_path):
+    """The replay restores fork env blocks without the pin; re-pin them."""
+    bundled = tmp_path / ".github" / "workflows" / "desktop-bundled-release.yml"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_text(
+        "env:\n"
+        "  RELEASE_CHANNEL_STORE: github\n"
+        "  # The handoff plane (each leg's packages, blockmaps and receipts) uses the\n"
+        "  # default R2 store. A GitHub-Releases handoff 404s on asset upload and leaves\n"
+        "  # releases with zero assets.\n"
+        "  RELEASE_CLAIM_TAG: ${{ inputs.claim-tag }}\n"
+        "jobs:\n"
+        "  stage-commit-win32-x64:\n"
+        "    env:\n"
+        "      TARGET: win32-x64\n"
+        "    steps:\n"
+        "      - run: python -m scripts.releases.handoff stage --channel-request x\n",
+        encoding="utf-8",
+    )
+    smoke = tmp_path / ".github" / "workflows" / "desktop-bundle-smoke.yml"
+    smoke.write_text(
+        "env:\n"
+        "  RELEASE_CHANNEL_STORE: github\n"
+        "  # Handoff reads use the default R2 store, the same plane the release legs write.\n"
+        "jobs:\n"
+        "  smoke:\n"
+        "    steps:\n"
+        "      - run: python -m scripts.releases.handoff fetch --public-base \"$PUBLIC_BASE\" \"${args[@]}\"\n",
+        encoding="utf-8",
+    )
+    changed = _reconcile_handoff_env_pins_after_replay(str(tmp_path))
+    assert set(changed) == {
+        ".github/workflows/desktop-bundled-release.yml",
+        ".github/workflows/desktop-bundle-smoke.yml",
+    }
+    assert "RELEASE_HANDOFF_STORE: github" in bundled.read_text(encoding="utf-8")
+    assert "      GH_TOKEN: ${{ github.token }}\n" in bundled.read_text(encoding="utf-8")
+    assert "RELEASE_HANDOFF_STORE: github" in smoke.read_text(encoding="utf-8")
+    assert "--public-base" not in smoke.read_text(encoding="utf-8")
+    assert _reconcile_handoff_env_pins_after_replay(str(tmp_path)) == []
+
+
 def test_desktop_overview_link_expectation_follows_the_branded_fixture(tmp_path):
     """The pane names the button by the fixture href's host+path; the expectation must too."""
     rel = "apps/desktop/src/app/redesign/overview-pane.test.tsx"
@@ -13895,15 +14143,7 @@ def test_desktop_overview_link_expectation_follows_the_branded_fixture(tmp_path)
     )
     assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == [rel]
     updated = path.read_text(encoding="utf-8")
-    assert r"/nastechresearch\.com\/release/" in updated
-    assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == []
-    # Today's branding maps the fixture host directly, so the branded
-    # expectation already matches the rendered name and is left alone.
-    path.write_text(
-        "expect(within(items).getByRole('button', { name: /nastechresearch\\.com\\/release/ })).toBeTruthy()\n"
-        "const url = 'Review https://nastechresearch.com/release before shipping.'\n",
-        encoding="utf-8",
-    )
+    assert r"/nastechresearch\.github\.io\/nastech-agent\/release/" in updated
     assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == []
 
 

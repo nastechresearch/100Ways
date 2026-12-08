@@ -39,6 +39,7 @@ LANES = (
 )
 NAMES = tuple(lane.name for lane in LANES)
 DEFAULT = frozenset(lane.name for lane in LANES if lane.default)
+CANARY = frozenset(NAMES) - {"upgrade", "termux"}
 
 DESKTOP = ("windows", "macos-arm64")
 WINDOWS = ("windows", "windows-store")
