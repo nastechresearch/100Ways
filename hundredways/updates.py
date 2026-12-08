@@ -13175,12 +13175,24 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
     ),
     # The fork's transport helpers are re-applied after the replay by
     # _reconcile_r2_fork_deltas; the file body itself is upstream's current
-    # download/cancellation plane, which the fork adopted wholesale.
+    # download/cancellation plane, which the fork adopted wholesale.  The
+    # merged fork main now carries that upstream body too, so the old
+    # fork-side absence anchor no longer discriminates; the fork-delta
+    # symbols on the fork side are the guard.
     "scripts/releases/r2.py": (
         ("def _wait_for_retry(", "class _DownloadCancelled",
          "def download_public_object("),
         ("def public_artifact_path(", "class OutsideArchive"),
-        ("def _wait_for_retry(",),
+        (),
+    ),
+    # Upstream switched the icon-generation test to defusedxml and added
+    # rewrite-preservation cases the fork copy lacks; the fork side holds
+    # no test the branded text lacks, so upstream owns the file whole.
+    "tests/scripts/test_icon_generation_exit.py": (
+        ("from defusedxml import ElementTree as SafeET",
+         "def test_rewrite_replaces_a_container_whose_smaller_frame_changed"),
+        ("composed = ET.fromstring",),
+        ("from defusedxml import ElementTree as SafeET",),
     ),
     # Upstream rebuilt the installed-proof env into build_validation_env
     # with process-tree teardown helpers; the fork's short copy predates
@@ -13256,6 +13268,9 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
     ".github/workflows/e2e-desktop-core.yml": (
         "Desktop core E2E (Linux", "Desktop core E2E (Linux"),
     "scripts/releases/r2.py": ("def signed_request(", "def signed_request("),
+    "tests/scripts/test_icon_generation_exit.py": (
+        "def test_rewrite_replaces_a_container_whose_smaller_frame_changed",
+        "composed = ET.fromstring"),
     "scripts/termux/validate_installed.py": (
         "def build_validation_env(", "def validate_update_refusal("),
     ".github/workflows/install-e2e-macos-run.yml": ("leg_retry.py", "bootstrap_skip"),
