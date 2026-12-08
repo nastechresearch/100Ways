@@ -1792,13 +1792,14 @@ def _reconcile_desktop_overview_link_expectation(dst: str) -> list[str]:
     """Align the overview-pane link expectation with the branded fixture URL.
 
     Upstream's group-chat test expects the link button to be named by its
-    fixture URL (``nousresearch.com/release``).  Branding rewrites the
-    fixture URL to the fork's GitHub Pages release URL, which gains the
-    ``/nastech-agent`` path segment, but the host-only regex the branding
-    produces no longer matches the rendered accessible name
-    (``nastechresearch.github.io/nastech-agent/release``).  Rewrite that
-    one expectation to the branded fixture's full path; fail closed when
-    neither form ships.
+    fixture URL (``nousresearch.com/release``).  The pane derives the
+    button title as the fixture href's hostname+path (``linkLabel``), and
+    branding now maps the fixture host directly
+    (``nousresearch.com`` -> ``nastechresearch.com``), so the branded
+    expectation already matches the rendered name.  Expectations written
+    under the older Pages mapping (host-only ``github.io/release`` or the
+    ``github.io/nastech-agent/release`` rewrite) are rewritten to the
+    current form; fail closed when no known form ships.
     """
     rel = "apps/desktop/src/app/redesign/overview-pane.test.tsx"
     path = os.path.join(dst, *rel.split("/"))
@@ -1806,18 +1807,22 @@ def _reconcile_desktop_overview_link_expectation(dst: str) -> list[str]:
         return []
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
-    old = r"/nastechresearch\.github\.io\/release/"
-    new = r"/nastechresearch\.github\.io\/nastech-agent\/release/"
-    if new in text:
+    current = r"/nastechresearch\.com\/release/"
+    legacy = (
+        r"/nastechresearch\.github\.io\/nastech-agent\/release/",
+        r"/nastechresearch\.github\.io\/release/",
+    )
+    present = [form for form in legacy if form in text]
+    if current in text and not present:
         return []
-    if text.count(old) != 1:
-        raise ValueError(
-            f"{rel} carries neither the branded-fixture link expectation nor "
-            "its host-only predecessor; re-derive the anchor from upstream's "
-            "current overview-pane test instead of weakening the assertion.")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text.replace(old, new, 1))
-    return [rel]
+    if len(present) == 1 and current not in text and text.count(present[0]) == 1:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text.replace(present[0], current, 1))
+        return [rel]
+    raise ValueError(
+        f"{rel} carries neither the branded-fixture link expectation nor "
+        "its host-only predecessor; re-derive the anchor from upstream's "
+        "current overview-pane test instead of weakening the assertion.")
 
 
 def _reconcile_ui_tui_import_order(dst: str) -> list[str]:

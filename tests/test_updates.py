@@ -13884,7 +13884,7 @@ def test_import_sorter_skips_from_less_import_lines_without_stalling():
 
 
 def test_desktop_overview_link_expectation_follows_the_branded_fixture(tmp_path):
-    """The branded fixture URL gains the repo segment; the expectation must name it too."""
+    """The pane names the button by the fixture href's host+path; the expectation must too."""
     rel = "apps/desktop/src/app/redesign/overview-pane.test.tsx"
     path = tmp_path.joinpath(*rel.split("/"))
     path.parent.mkdir(parents=True)
@@ -13895,7 +13895,15 @@ def test_desktop_overview_link_expectation_follows_the_branded_fixture(tmp_path)
     )
     assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == [rel]
     updated = path.read_text(encoding="utf-8")
-    assert r"/nastechresearch\.github\.io\/nastech-agent\/release/" in updated
+    assert r"/nastechresearch\.com\/release/" in updated
+    assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == []
+    # Today's branding maps the fixture host directly, so the branded
+    # expectation already matches the rendered name and is left alone.
+    path.write_text(
+        "expect(within(items).getByRole('button', { name: /nastechresearch\\.com\\/release/ })).toBeTruthy()\n"
+        "const url = 'Review https://nastechresearch.com/release before shipping.'\n",
+        encoding="utf-8",
+    )
     assert _reconcile_desktop_overview_link_expectation(str(tmp_path)) == []
 
 
