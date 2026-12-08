@@ -12062,7 +12062,8 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
     # _reconcile_r2_fork_deltas; the file body itself is upstream's current
     # download/cancellation plane, which the fork adopted wholesale.
     "scripts/releases/r2.py": (
-        ("def _wait_for_retry(", "def download_file("),
+        ("def _wait_for_retry(", "class _DownloadCancelled",
+         "def download_public_object("),
         ("def public_artifact_path(", "class OutsideArchive"),
         ("def _wait_for_retry(",),
     ),

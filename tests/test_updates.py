@@ -13603,7 +13603,7 @@ def test_r2_collision_keeps_branded_and_reapplies_fork_deltas(tmp_path):
     upstream = (
         "def signed_request():\n    return 'new'\n\n\n"
         "def _wait_for_retry():\n    return True\n\n\n"
-        "def download_file():\n    return _wait_for_retry()\n\n\n"
+        "class _DownloadCancelled(Exception):\n    pass\n\n\n"
         + _HANDOFF_R2_OLD_1 + "\n\n"
         "def download_public_object(base, key, file, headers):\n"
         "    _download_url(public_artifact_url(base, key), file, headers,\n"
@@ -13625,7 +13625,7 @@ def test_r2_collision_keeps_branded_and_reapplies_fork_deltas(tmp_path):
     dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
     reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
     text = (Path(dst) / rel).read_text()
-    assert "def _wait_for_retry(" in text and "def download_file(" in text
+    assert "def _wait_for_retry(" in text and "class _DownloadCancelled" in text
     assert "class OutsideArchive" in text and "def public_artifact_path(" in text
     assert "parsed.path.replace('%2B', '+')" in text
     assert "safe='/+'" in text and "workers.dev" in text
