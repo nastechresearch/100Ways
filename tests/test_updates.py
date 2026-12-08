@@ -57,6 +57,24 @@ from hundredways.updates import (
     _LANES_DEFAULT_FORK,
     _TAG_ADMISSION_TESTS,
     _TAG_ADMISSION_TESTS_EDITS,
+    _APPROVALS_SUGGEST_TESTS,
+    _APPROVALS_SUGGEST_TESTS_EDITS,
+    _DOWNLOAD_SURFACE_TESTS,
+    _DOWNLOAD_SURFACE_TESTS_EDITS,
+    _AUTOUPDATE_PROMOTION_TESTS,
+    _AUTOUPDATE_PROMOTION_TESTS_EDITS,
+    _AUTOUPDATE_INSPECTION_TESTS,
+    _AUTOUPDATE_INSPECTION_TESTS_EDITS,
+    _RELEASE_R2_TESTS,
+    _RELEASE_R2_TESTS_EDITS,
+    _RELEASE_CHANNELS_NATIVE_TESTS,
+    _RELEASE_CHANNELS_NATIVE_TESTS_EDITS,
+    _HTTPS_ORIGIN_HEAD_TESTS,
+    _HTTPS_ORIGIN_HEAD_TESTS_EDITS,
+    _RELEASE_ARTIFACTS_TESTS,
+    _RELEASE_ARTIFACTS_TESTS_EDITS,
+    _CANARY_RELEASE_PIPELINE_TESTS,
+    _CANARY_RELEASE_PIPELINE_TESTS_EDITS,
     _RELEASE_CHANNELS_TESTS,
     _RELEASE_CHANNELS_TESTS_EDITS,
     _RELEASE_ENTRYPOINT,
@@ -111,6 +129,7 @@ from hundredways.updates import (
     _reconcile_handoff_env_pins_after_replay,
     _reconcile_commit_claim_trust_boundary,
     _reconcile_native_chromium_deferral,
+    _reconcile_release_artifacts_download_helpers,
     _sort_brand_import_statements,
     _sort_brand_named_export_blocks,
     _sort_brand_named_import_blocks,
@@ -9038,6 +9057,15 @@ _FORK_LANE_EDITS = (
     (_STABLE_RELEASE_TESTS, _STABLE_RELEASE_TESTS_EDITS),
     (_RELEASE_ENTRYPOINT_TESTS, _RELEASE_ENTRYPOINT_TESTS_EDITS),
     (_STABLE_RELEASE_GRAPH_TESTS, _STABLE_RELEASE_GRAPH_TESTS_EDITS),
+    (_APPROVALS_SUGGEST_TESTS, _APPROVALS_SUGGEST_TESTS_EDITS),
+    (_DOWNLOAD_SURFACE_TESTS, _DOWNLOAD_SURFACE_TESTS_EDITS),
+    (_AUTOUPDATE_PROMOTION_TESTS, _AUTOUPDATE_PROMOTION_TESTS_EDITS),
+    (_AUTOUPDATE_INSPECTION_TESTS, _AUTOUPDATE_INSPECTION_TESTS_EDITS),
+    (_RELEASE_R2_TESTS, _RELEASE_R2_TESTS_EDITS),
+    (_RELEASE_ARTIFACTS_TESTS, _RELEASE_ARTIFACTS_TESTS_EDITS),
+    (_CANARY_RELEASE_PIPELINE_TESTS, _CANARY_RELEASE_PIPELINE_TESTS_EDITS),
+    (_RELEASE_CHANNELS_NATIVE_TESTS, _RELEASE_CHANNELS_NATIVE_TESTS_EDITS),
+    (_HTTPS_ORIGIN_HEAD_TESTS, _HTTPS_ORIGIN_HEAD_TESTS_EDITS),
 )
 
 
@@ -9061,7 +9089,21 @@ def _lane_release_tree(tmp_path, rel, edits):
     return root, path
 
 
-@pytest.mark.parametrize("rel, edits", _FORK_LANE_EDITS, ids=[rel for rel, _ in _FORK_LANE_EDITS])
+def _fork_lane_edits_by_rel():
+    """Every fork-lane entry grouped by file, in table order.
+
+    A file may carry two entries under different markers (the lanes rewrite
+    and a later surface rewrite), so the fixed-point case runs once per file
+    over the concatenation of its entries' pairs.
+    """
+    grouped: dict[str, list] = {}
+    for rel, edits in _FORK_LANE_EDITS:
+        grouped.setdefault(rel, []).extend(edits)
+    return [(rel, tuple(edits)) for rel, edits in grouped.items()]
+
+
+@pytest.mark.parametrize("rel, edits", _fork_lane_edits_by_rel(),
+                         ids=[rel for rel, _ in _fork_lane_edits_by_rel()])
 def test_fork_lane_release_pairs_apply_once_and_reach_a_fixed_point(tmp_path, rel, edits):
     """Every pair matches upstream exactly once, in order, and the result stops there.
 
@@ -9073,7 +9115,8 @@ def test_fork_lane_release_pairs_apply_once_and_reach_a_fixed_point(tmp_path, re
     """
     root, path = _lane_release_tree(tmp_path, rel, edits)
 
-    assert _reconcile_fork_lane_release_surface(str(root)) == [rel]
+    entries = [1 for entry_rel, _ in _FORK_LANE_EDITS if entry_rel == rel]
+    assert _reconcile_fork_lane_release_surface(str(root)) == [rel] * len(entries)
     text = path.read_text(encoding="utf-8")
     assert text == "".join(after for _, after in edits)
     assert _reconcile_fork_lane_release_surface(str(root)) == []
@@ -9235,13 +9278,13 @@ def test_fork_lane_release_fails_loudly_when_upstream_moved(tmp_path, drop):
 def test_fork_lane_release_runs_from_reconcile_tree(tmp_path):
     """``reconcile_tree`` must dispatch it, or the fork receives none of the five."""
     root = tmp_path / "candidate"
-    for rel, edits in _FORK_LANE_EDITS:
+    for rel, edits in _fork_lane_edits_by_rel():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(before for before, _ in edits), encoding="utf-8")
 
     result = reconcile_tree(str(root))
-    for rel, edits in _FORK_LANE_EDITS:
+    for rel, edits in _fork_lane_edits_by_rel():
         assert rel in result.fixed
         assert (root / rel).read_text(encoding="utf-8") == "".join(
             after for _, after in edits)
@@ -14129,6 +14172,37 @@ def test_handoff_env_pins_after_replay_restore_fork_env_blocks(tmp_path):
     assert "RELEASE_HANDOFF_STORE: github" in smoke.read_text(encoding="utf-8")
     assert "--public-base" not in smoke.read_text(encoding="utf-8")
     assert _reconcile_handoff_env_pins_after_replay(str(tmp_path)) == []
+
+
+def test_release_artifacts_download_helpers_port_upstream_block(tmp_path):
+    """The fork file gains upstream's urllib helpers; only the R2 branch routes there."""
+    rel = "scripts/bundles/release_artifacts.py"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "import urllib.request\n"
+        "from dataclasses import dataclass\n"
+        "from typing import Iterable\n"
+        "from scripts.releases.stable import read_admitted_candidate, accepted_smoke_results, validate_candidates\n"
+        "def release_channel(tag):\n"
+        "    return \"stable\"\n"
+        "def materialize(manifest, root, *, public_base):\n"
+        "    from scripts.releases.handoff import store\n"
+        "    chosen = store(public_base)\n"
+        "    for item in manifest['files']:\n"
+        "        key = 'k'\n"
+        "        chosen.download_public_object(public_base, key, root / relative,\n"
+        "                                      expected_size=item[\"size\"], expected_sha256=item[\"sha256\"])\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_release_artifacts_download_helpers(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "def _download_verified_artifact(" in text
+    assert "def _verify_public_head_size(" in text
+    assert "def _pointer_publisher(" in text
+    assert "if chosen is gh_transport:" in text
+    assert "from scripts.releases import gh_transport" in text
+    assert _reconcile_release_artifacts_download_helpers(str(tmp_path)) == []
 
 
 def test_desktop_overview_link_expectation_follows_the_branded_fixture(tmp_path):
