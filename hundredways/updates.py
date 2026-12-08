@@ -19035,6 +19035,42 @@ _CANARY_RELEASE_PIPELINE_TESTS_EDITS = (
     ),
 )
 
+_MUSL_BOOTSTRAP_TESTS = "tests/scripts/install/test_install_sh_musl_uv_bootstrap.py"
+_MUSL_BOOTSTRAP_TESTS_MARK = 'def _elf64('
+_MUSL_BOOTSTRAP_TESTS_EDITS = (
+    (
+        '"""install.sh bootstraps musl uv when the native userland is musl (#123682)."""\n\nimport json\nimport subprocess\nfrom pathlib import Path\n\nimport pytest\n\npytestmark = pytest.mark.platforms("linux")\n\nROOT = Path(__file__).resolve().parents[3]\n\n\ndef test_musl_elf_interpreter_selects_musl_uv_even_when_ldd_says_glibc():\n    # The ELF interpreter of /bin/sh decides, as in pm/store.py; a glibc ldd\n    # (musl installed as a secondary toolchain, or a gcompat shim) must not.\n    script = r"""\nsource "$1" --manifest >/dev/null\nuname() { case "$1" in -m) echo x86_64 ;; -s) echo Linux ;; esac; }\nhead() { printf \'\\177ELF\\0\\0\\0/lib/ld-musl-x86_64.so.1\\0\'; }\nldd() { echo "ldd (GNU libc) 2.39"; }\ntarget="$(uv_bootstrap_target)"\nuv_bootstrap_pin "$target"\nprintf \'%s\\n%s\\n%s\\n\' "$target" "$UV_PIN_URL" "$UV_PIN_SHA256"\n"""\n    result = subprocess.run(\n        ["bash", "-c", script, "_", str(ROOT / "scripts" / "install.sh")],\n        check=True, capture_output=True, text=True,\n    )\n    row = json.loads((ROOT / "pm" / "lock.json").read_text())["packages"]["uv"]["artifacts"]["linux-x64-musl"]\n    assert result.stdout.splitlines() == ["linux-x64-musl", row["url"], row["sha256"]]\n',
+        '"""install.sh selects the uv artifact for the native userland\'s libc (#123682)."""\n\nimport json\nimport struct\nimport subprocess\nfrom pathlib import Path\n\nimport pytest\n\npytestmark = pytest.mark.platforms("linux")\n\nROOT = Path(__file__).resolve().parents[3]\nINSTALL_SH = ROOT / "scripts" / "install.sh"\n\n\ndef _elf64(interp: str, *, interp_offset: int = 0x2E0, decoy: bytes = b"") -> bytes:\n    """Minimal ELF64 little-endian image with one PT_INTERP segment."""\n    ehsize, phentsize, phnum = 64, 56, 2\n    data = interp.encode() + b"\\x00"\n    ehdr = bytearray(64)\n    ehdr[0:4] = b"\\x7fELF"\n    ehdr[4] = 2  # ELFCLASS64\n    ehdr[5] = 1  # ELFDATA2LSB\n    struct.pack_into("<Q", ehdr, 0x20, ehsize)  # e_phoff\n    struct.pack_into("<HH", ehdr, 0x36, phentsize, phnum)\n    phdr = bytearray(phentsize * phnum)\n    struct.pack_into("<I", phdr, 0, 1)  # PT_LOAD\n    struct.pack_into("<I", phdr, phentsize, 3)  # PT_INTERP\n    struct.pack_into("<Q", phdr, phentsize + 8, interp_offset)  # p_offset\n    struct.pack_into("<Q", phdr, phentsize + 32, len(data))  # p_filesz\n    body = bytearray(bytes(ehdr) + bytes(phdr))\n    body.extend(b"\\x00" * (interp_offset - len(body)))\n    body[0x100:0x100 + len(decoy)] = decoy\n    return bytes(body + data)\n\n\ndef _target(tmp_path: Path, *probes: bytes, stubs: str = "") -> list[str]:\n    paths = []\n    for index, blob in enumerate(probes):\n        path = tmp_path / f"probe{index}"\n        path.write_bytes(blob)\n        paths.append(str(path))\n    script = r"""\nsource "$1" --manifest >/dev/null\nuname() { case "$1" in -m) echo x86_64 ;; -s) echo Linux ;; esac; }\neval "$2"\ntarget="$(uv_bootstrap_target "${@:3}")"\nuv_bootstrap_pin "$target"\nprintf \'%s\\n%s\\n%s\\n\' "$target" "$UV_PIN_URL" "$UV_PIN_SHA256"\n"""\n    result = subprocess.run(\n        ["bash", "-c", script, "_", str(INSTALL_SH), stubs, *paths],\n        check=True, capture_output=True, text=True,\n    )\n    return result.stdout.splitlines()\n\n\ndef _artifact(target: str) -> list[str]:\n    row = json.loads((ROOT / "pm" / "lock.json").read_text(encoding="utf-8-sig"))["packages"]["uv"]["artifacts"][target]\n    return [target, row["url"], row["sha256"]]\n\n\ndef test_musl_elf_interpreter_selects_musl_uv(tmp_path):\n    # The ELF interpreter of /bin/sh decides, as in pm/store.py; a glibc ldd\n    # (musl installed as a secondary toolchain, or a gcompat shim) must not.\n    stubs = \'ldd() { echo "ldd (GNU libc) 2.39"; }\'\n    assert _target(tmp_path, _elf64("/lib/ld-musl-x86_64.so.1"), stubs=stubs) == _artifact("linux-x64-musl")\n\n\ndef test_glibc_elf_wins_even_when_interp_lies_past_8k_and_file_mentions_musl(tmp_path):\n    # Fedora 44 places PT_INTERP at 0x10a000; a fixed head window misses it and\n    # the musl path embedded in the same binary must not decide the target.\n    # No ldd and a musl loader on disk (musl-libc as a cross toolchain) leave\n    # only the fallbacks, so the interpreter segment alone must say glibc.\n    blob = _elf64(\n        "/lib64/ld-linux-x86-64.so.2",\n        interp_offset=0x10A000,\n        decoy=b"/lib/ld-musl-x86_64.so.1",\n    )\n    stubs = "ldd() { return 127; }; compgen() { return 0; }"\n    assert _target(tmp_path, blob, stubs=stubs) == _artifact("linux-x64")\n',
+    ),
+)
+
+_CANARY_APT_RETENTION_TESTS = "tests/scripts/test_canary_apt_retention.py"
+_CANARY_APT_RETENTION_TESTS_MARK = "pool/{OLD}/n/{filename.replace('~', '-')}"
+_CANARY_APT_RETENTION_TESTS_EDITS = (
+    (
+        '    assert live_pool == {f"{ROOT}pool/{OLD}/h/{filename}"}',
+        '    assert live_pool == {f"{ROOT}pool/{OLD}/n/{filename.replace(\'~\', \'-\')}"}',
+    ),
+)
+
+_DESKTOP_BUILD_CACHE_TESTS = "tests/scripts/test_desktop_build_cache.py"
+_DESKTOP_BUILD_CACHE_TESTS_MARK = '"GITHUB_ACTION_PATH": str(action.parent)'
+_DESKTOP_BUILD_CACHE_TESTS_EDITS = (
+    (
+        '            env={**os.environ, **env, "GITHUB_OUTPUT": str(output), "RUNNER_OS": "Linux"},',
+        '            env={**os.environ, **env, "GITHUB_OUTPUT": str(output), "RUNNER_OS": "Linux",\n                 "GITHUB_ACTION_PATH": str(action.parent)},',
+    ),
+)
+
+_BUNDLE_NATIVE_TESTS = "tests/scripts/test_bundle_native.py"
+_BUNDLE_NATIVE_TESTS_MARK = 'def test_desktop_bundles_leave_chromium_to_the_first_use_install('
+_BUNDLE_NATIVE_TESTS_EDITS = (
+    (
+        'def test_macos_bundles_leave_chromium_to_the_first_use_install():\n    """The browser tool installs PM\'s pinned Chromium on first use. Shipping it pushed the macOS update\n    ZIP past 1 GiB, which Squirrel.Mac before Electron 44.7 crashes on while downloading."""\n    mac = native._bundle_package_names("darwin-arm64")\n    assert "chromium" not in mac\n    assert {"python", "uv"} <= set(mac)\n    for target in ("win32-x64", "win32-arm64", "linux-x64"):\n        assert "chromium" in native._bundle_package_names(target)',
+        '@pytest.mark.parametrize("target", [\n    "darwin-arm64",\n    "darwin-x64",\n    "win32-x64",\n    "win32-arm64",\n    "linux-x64",\n    "linux-arm64",\n])\ndef test_desktop_bundles_leave_chromium_to_the_first_use_install(target):\n    """Every desktop bundle leaves Chromium to browser.launcher\'s first-use install into the writable store."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)',
+    ),
+)
+
 _FORK_LANE_RELEASE = (
     (_TAG_ADMISSION_TESTS, _TAG_ADMISSION_TESTS_MARK, _TAG_ADMISSION_TESTS_EDITS),
     (_RELEASE_ENTRYPOINT, _RELEASE_ENTRYPOINT_MARK, _RELEASE_ENTRYPOINT_EDITS),
@@ -19063,6 +19099,14 @@ _FORK_LANE_RELEASE = (
      _RELEASE_CHANNELS_NATIVE_TESTS_EDITS),
     (_HTTPS_ORIGIN_HEAD_TESTS, _HTTPS_ORIGIN_HEAD_TESTS_MARK,
      _HTTPS_ORIGIN_HEAD_TESTS_EDITS),
+    (_MUSL_BOOTSTRAP_TESTS, _MUSL_BOOTSTRAP_TESTS_MARK,
+     _MUSL_BOOTSTRAP_TESTS_EDITS),
+    (_CANARY_APT_RETENTION_TESTS, _CANARY_APT_RETENTION_TESTS_MARK,
+     _CANARY_APT_RETENTION_TESTS_EDITS),
+    (_DESKTOP_BUILD_CACHE_TESTS, _DESKTOP_BUILD_CACHE_TESTS_MARK,
+     _DESKTOP_BUILD_CACHE_TESTS_EDITS),
+    (_BUNDLE_NATIVE_TESTS, _BUNDLE_NATIVE_TESTS_MARK,
+     _BUNDLE_NATIVE_TESTS_EDITS),
 
 )
 
