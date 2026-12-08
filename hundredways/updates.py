@@ -1693,6 +1693,12 @@ def _sort_brand_import_statements(text: str) -> str:
             statements.append((end, scan + 1, spec, False))
             end = scan + 1
         if not clean or len(statements) < 2:
+            if end == index:
+                # The run's first statement has no ``from`` clause (e.g. a
+                # Python ``import json, sys`` inside a template literal):
+                # emit the line as written and advance, or the outer loop
+                # retries this same line forever.
+                end = index + 1
             out.extend(lines[index:end])
             index = end
             continue

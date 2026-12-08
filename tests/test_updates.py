@@ -13861,6 +13861,28 @@ def test_desktop_import_blocks_are_resorted_to_the_lint_order(tmp_path):
     assert _reconcile_desktop_import_order(str(tmp_path)) == []
 
 
+def test_import_sorter_skips_from_less_import_lines_without_stalling():
+    """A template-embedded ``import json, sys`` line starts a run the sorter cannot read.
+
+    The run parser finds no ``from`` clause before the blank line, marks the
+    run unclean, and must emit the line and move on -- retrying the same line
+    forever hung the CI pipeline at full CPU in this loop.
+    """
+    text = (
+        "const script = `\n"
+        "import json, sys\n"
+        "\n"
+        "print(sys.argv)\n"
+        "`\n"
+        "import { b } from './b'\n"
+        "import { a } from './a'\n"
+    )
+    updated = _sort_brand_import_statements(text)
+    assert "import json, sys" in updated
+    assert updated.index("'./a'") < updated.index("'./b'")
+    assert _sort_brand_import_statements(updated) == updated
+
+
 def test_desktop_overview_link_expectation_follows_the_branded_fixture(tmp_path):
     """The branded fixture URL gains the repo segment; the expectation must name it too."""
     rel = "apps/desktop/src/app/redesign/overview-pane.test.tsx"
