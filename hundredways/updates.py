@@ -12987,12 +12987,20 @@ def _reconcile_pnpm_lock_final_sync(
             "pnpm-lock.yaml cannot be synced to the candidate manifests "
             "after the fork replay; refusing to publish an incoherent lock"
         )
-    if synced == merged:
-        return []
-    with open(lock_path, "w", encoding="utf-8") as fh:
-        fh.write(synced)
-    _reconcile_pnpm_importer_key_order(dst)
-    return [_PNPM_LOCK_FILENAME]
+    fixed: list[str] = []
+    if synced != merged:
+        with open(lock_path, "w", encoding="utf-8") as fh:
+            fh.write(synced)
+        _reconcile_pnpm_importer_key_order(dst)
+        fixed.append(_PNPM_LOCK_FILENAME)
+    # Restoring package records from the branded upstream lock puts
+    # upstream's ui digest back under the fork's ui key, undoing the
+    # earlier _reconcile_pnpm_ui_integrity repoint.  Repoint it here,
+    # after every record restoration, as the last lock act.
+    for rel in _reconcile_pnpm_ui_integrity(dst):
+        if rel not in fixed:
+            fixed.append(rel)
+    return fixed
 
 
 def _resolve_pnpm_lock_divergence(

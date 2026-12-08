@@ -14137,6 +14137,60 @@ def test_pnpm_lock_final_sync_repairs_the_replayed_lock(tmp_path):
         str(dst), str(upstream), BrandingRules()) == []
 
 
+def test_pnpm_lock_final_sync_repoints_ui_digest_at_fork_tarball(tmp_path):
+    """The final sync must not leave upstream's ui digest under the fork's key.
+
+    Branding renames ``@nous-research/ui`` to the fork scope, whose tarball
+    has different bytes and therefore a different integrity.  Restoring
+    package records from the branded upstream lock puts upstream's digest
+    back under the fork's key (the earlier ui-integrity pass already ran),
+    and a frozen install then fails integrity.  The final sync repoints
+    the digest at the fork's published tarball as its last act.
+    """
+    version = sorted(_NASTECH_UI_INTEGRITY)[-1]
+    expected = _NASTECH_UI_INTEGRITY[version]
+    dst = tmp_path / "candidate"
+    upstream = tmp_path / "upstream"
+    dst.mkdir(parents=True)
+    upstream.mkdir(parents=True)
+    (dst / "package.json").write_text(json.dumps({
+        "devDependencies": {"@nastech-research/ui": version},
+    }))
+    lock_template = (
+        "lockfileVersion: '9.0'\n"
+        "\n"
+        "importers:\n"
+        "  .:\n"
+        "    devDependencies:\n"
+        "      '@{scope}/ui':\n"
+        f"        specifier: {version}\n"
+        f"        version: {version}\n"
+        "\n"
+        "packages:\n"
+        "  '@{scope}/ui@{version}':\n"
+        "    resolution: {integrity: sha512-AAAAAAAA}\n"
+        "\n"
+        "snapshots:\n"
+        "  '@{scope}/ui@{version}':\n"
+    )
+    (upstream / "pnpm-lock.yaml").write_text(
+        lock_template.replace("{scope}", "nous-research").replace("{version}", version),
+        encoding="utf-8")
+    (dst / "pnpm-lock.yaml").write_text(
+        lock_template.replace("{scope}", "nastech-research").replace("{version}", version),
+        encoding="utf-8")
+
+    changed = _reconcile_pnpm_lock_final_sync(
+        str(dst), str(upstream), BrandingRules())
+    assert changed == ["pnpm-lock.yaml"]
+    text = (dst / "pnpm-lock.yaml").read_text(encoding="utf-8")
+    assert "sha512-AAAAAAAA" not in text
+    assert expected in text
+    # Idempotent on its own output.
+    assert _reconcile_pnpm_lock_final_sync(
+        str(dst), str(upstream), BrandingRules()) == []
+
+
 def test_pnpm_lock_sync_judges_entries_by_the_override_effective_specifier(tmp_path):
     """An exact-name workspace override IS the recorded specifier.
 
