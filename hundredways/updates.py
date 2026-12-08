@@ -19071,6 +19071,15 @@ _BUNDLE_NATIVE_TESTS_EDITS = (
     ),
 )
 
+_CODE_HEALTH_TESTS = "tests/scripts/test_code_health.py"
+_CODE_HEALTH_TESTS_MARK = 'first_party=frozenset())'
+_CODE_HEALTH_TESTS_EDITS = (
+    (
+        'Measurer(repo, resolve_ruff(repo), known_env=set())',
+        'Measurer(repo, resolve_ruff(repo), known_env=set(), first_party=frozenset())',
+    ),
+)
+
 _FORK_LANE_RELEASE = (
     (_TAG_ADMISSION_TESTS, _TAG_ADMISSION_TESTS_MARK, _TAG_ADMISSION_TESTS_EDITS),
     (_RELEASE_ENTRYPOINT, _RELEASE_ENTRYPOINT_MARK, _RELEASE_ENTRYPOINT_EDITS),
@@ -19107,6 +19116,8 @@ _FORK_LANE_RELEASE = (
      _DESKTOP_BUILD_CACHE_TESTS_EDITS),
     (_BUNDLE_NATIVE_TESTS, _BUNDLE_NATIVE_TESTS_MARK,
      _BUNDLE_NATIVE_TESTS_EDITS),
+    (_CODE_HEALTH_TESTS, _CODE_HEALTH_TESTS_MARK,
+     _CODE_HEALTH_TESTS_EDITS),
 
 )
 
