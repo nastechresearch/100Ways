@@ -14327,6 +14327,86 @@ def _reconcile_pnpm_minimum_release_age_exclusions(dst: str) -> list[str]:
     return [rel]
 
 
+def _pnpm_workspace_package_entries(lines: list[str]) -> list[tuple[str, str]]:
+    """(unquoted value, raw entry text) for each ``packages:`` list item."""
+    spans = _lockfile_top_level_spans(lines)
+    if "packages" not in spans:
+        return []
+    start, end = spans["packages"]
+    entries: list[tuple[str, str]] = []
+    for line in lines[start + 1:end]:
+        match = re.match(r"^(\s+)-\s+('(?:[^']|'')*'|\"(?:[^\"\\]|\\.)*\"|[^:\s#][^#]*?)\s*(?:#.*)?\n?$", line)
+        if match is None:
+            continue
+        raw_value = match.group(2).strip()
+        if len(raw_value) >= 2 and raw_value[0] == raw_value[-1] == "'":
+            value = raw_value[1:-1].replace("''", "'")
+        elif len(raw_value) >= 2 and raw_value[0] == raw_value[-1] == '"':
+            value = raw_value[1:-1]
+        else:
+            value = raw_value
+        entries.append((value, line.rstrip("\n")))
+    return entries
+
+
+def _reconcile_pnpm_workspace_exclusions(dst: str, upstream_src: str) -> list[str]:
+    """Keep upstream ``packages:`` exclusions the fork-preferred replay dropped.
+
+    ``pnpm-workspace.yaml`` resolves fork-side per conflict hunk, so when
+    upstream's ``- '!apps/docs'`` exclusion lands in a hunk the fork also
+    rewrote (the overrides region), the fork side wins and the exclusion
+    is gone -- while the excluded directory itself is carried into the
+    candidate from the upstream tree.  ``apps/*`` then claims a package
+    the merged lock deliberately has no importer for, and every frozen
+    install fails with ``ERR_PNPM_PACKAGE_MANAGER_NO_IMPORTER``.
+
+    Only exclusion (``!``) entries are unioned in, verbatim from
+    upstream: an exclusion declares a directory upstream itself keeps
+    out of the pnpm workspace (its own lockfile), so restoring it can
+    never add a member the fork did not choose.  Positive patterns stay
+    the fork's -- its member list is a deliberate fork edit.
+    """
+    if not upstream_src:
+        return []
+    rel = "pnpm-workspace.yaml"
+    dst_path = os.path.join(dst, rel)
+    upstream_path = os.path.join(upstream_src, rel)
+    try:
+        with open(dst_path, encoding="utf-8") as fh:
+            dst_lines = fh.read().splitlines(keepends=True)
+        with open(upstream_path, encoding="utf-8") as fh:
+            upstream_lines = fh.read().splitlines(keepends=True)
+    except OSError:
+        return []
+    dst_entries = _pnpm_workspace_package_entries(dst_lines)
+    if not dst_entries:
+        return []
+    existing = {value for value, _raw in dst_entries}
+    missing = [
+        raw for value, raw in _pnpm_workspace_package_entries(upstream_lines)
+        if value.startswith("!") and value not in existing
+    ]
+    if not missing:
+        return []
+    spans = _lockfile_top_level_spans(dst_lines)
+    start, end = spans["packages"]
+    indent_match = re.match(r"^(\s+)-", dst_entries[0][1])
+    indent = indent_match.group(1) if indent_match else "  "
+    insertion: list[str] = []
+    for raw in missing:
+        body = raw.strip()
+        # raw is the upstream ``- ...`` line; re-indent to the dst block.
+        content = body[1:].lstrip() if body.startswith("-") else body
+        insertion.append(f"{indent}- {content}\n")
+    insert_at = end
+    while insert_at > start and not dst_lines[insert_at - 1].strip():
+        insert_at -= 1
+    new_lines = dst_lines[:insert_at] + insertion + dst_lines[insert_at:]
+    with open(dst_path, "w", encoding="utf-8") as fh:
+        fh.write("".join(new_lines))
+    return [rel]
+
+
 def _reconcile_pnpm_lock_final_sync(
     dst: str, upstream_src: str, rules: BrandingRules | None,
 ) -> list[str]:
@@ -16610,6 +16690,10 @@ def reconcile_tree(
         if rel not in result.fixed:
             result.fixed.append(rel)
     for rel in _reconcile_pnpm_minimum_release_age_exclusions(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_pnpm_workspace_exclusions(dst, upstream_src):
         result.total += 1
         if rel not in result.fixed:
             result.fixed.append(rel)

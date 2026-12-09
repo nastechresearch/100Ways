@@ -128,6 +128,7 @@ from hundredways.updates import (
     _reconcile_pm_wire_write_resilience,
     _reconcile_pnpm_lock_final_sync,
     _reconcile_pnpm_minimum_release_age_exclusions,
+    _reconcile_pnpm_workspace_exclusions,
     _reconcile_npmrc_min_release_age_exclude_brand,
     _reconcile_shared_named_export_order,
     _reconcile_signing_gated_defaults,
@@ -10938,6 +10939,58 @@ def test_pnpm_minimum_release_age_exclusions_are_added_without_dropping_fork_ent
     )
     # idempotent
     assert _reconcile_pnpm_minimum_release_age_exclusions(str(tmp_path)) == []
+
+
+def test_pnpm_workspace_exclusions_survive_the_fork_preferred_replay(tmp_path):
+    """Upstream ``packages:`` exclusions dropped by the fork replay return.
+
+    ``pnpm-workspace.yaml`` resolves fork-side per hunk, so upstream's
+    ``- '!apps/docs'`` exclusion (the docs app keeps its own npm lockfile)
+    is lost whenever it lands in a hunk the fork also rewrote.  The
+    candidate then carries ``apps/docs/package.json`` under ``apps/*``
+    with no lockfile importer for it, and every frozen install fails
+    with ``ERR_PNPM_PACKAGE_MANAGER_NO_IMPORTER`` (100Ways run
+    48360353577, the pnpm-deps FOD probe).  Positive upstream patterns
+    are deliberately NOT unioned: the fork's member list is its own.
+    """
+    dst = tmp_path / "candidate"
+    upstream = tmp_path / "upstream"
+    dst.mkdir()
+    upstream.mkdir()
+    (dst / "pnpm-workspace.yaml").write_text(
+        "packages:\n"
+        "  - apps/*\n"
+        "  - ui-tui\n"
+        "  - web\n"
+        "\n"
+        "overrides:\n"
+        "  lodash: 4.18.1\n",
+        encoding="utf-8",
+    )
+    (upstream / "pnpm-workspace.yaml").write_text(
+        "packages:\n"
+        "  - apps/*\n"
+        "  # The docs app keeps its own npm lockfile and install.\n"
+        "  - '!apps/docs'\n"
+        "  - ui-tui\n"
+        "  - '!apps/legacy-docs'\n"
+        "  - some-upstream-only-member\n"
+        "\n"
+        "overrides:\n"
+        "  lodash: 4.17.21\n",
+        encoding="utf-8",
+    )
+    changed = _reconcile_pnpm_workspace_exclusions(str(dst), str(upstream))
+    assert changed == ["pnpm-workspace.yaml"]
+    rendered = (dst / "pnpm-workspace.yaml").read_text(encoding="utf-8")
+    import yaml
+    parsed = yaml.safe_load(rendered)
+    assert "!apps/docs" in parsed["packages"]
+    assert "!apps/legacy-docs" in parsed["packages"]
+    assert "some-upstream-only-member" not in parsed["packages"]
+    assert parsed["overrides"] == {"lodash": "4.18.1"}  # fork pin untouched
+    # idempotent
+    assert _reconcile_pnpm_workspace_exclusions(str(dst), str(upstream)) == []
 
 
 def test_pnpm_lock_replays_the_workspace_pins_before_resolving_its_collision(tmp_path):
