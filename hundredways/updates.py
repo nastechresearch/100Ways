@@ -14248,7 +14248,7 @@ def _reconcile_pnpm_minimum_release_age_exclusions(dst: str) -> list[str]:
     additions = [
         (
             "@nastech-research/ui@0.19.2",
-            "@nastech-research/ui@0.19.2  # upstream: 0.19.1 without the licensed "
+            "'@nastech-research/ui@0.19.2'  # upstream: 0.19.1 without the licensed "
             "font files (Collapse, Rules, Mondwest, Neuebit); same code",
         ),
         (

@@ -10903,7 +10903,13 @@ def test_pnpm_minimum_release_age_exclusions_are_added_without_dropping_fork_ent
     assert "electron@44.10.2" in rendered
     assert "pele@1.13.0" in rendered
     assert rendered.count("tar@7.5.24") == 1  # existing key is not duplicated
-    assert "@nastech-research/ui@0.19.2" in rendered
+    assert "'@nastech-research/ui@0.19.2'" in rendered
+    import yaml
+    parsed = yaml.safe_load(rendered)
+    assert "@nastech-research/ui@0.19.2" in parsed["minimumReleaseAgeExclude"] or any(
+        str(entry).startswith("@nastech-research/ui@0.19.2")
+        for entry in parsed["minimumReleaseAgeExclude"]
+    )
     # idempotent
     assert _reconcile_pnpm_minimum_release_age_exclusions(str(tmp_path)) == []
 
