@@ -10838,6 +10838,44 @@ _LOCK_GLOB_FORK = (
 )
 
 
+def test_identical_duplicate_lockfile_keys_are_collapsed_but_differing_ones_fail(tmp_path):
+    """Hunk-granularity take-ours can re-insert unchanged spans; pnpm rejects
+    any duplicate mapping key, so identical repeats collapse and differing
+    repeats fail closed instead of picking a side silently."""
+    lines = [
+        "lockfileVersion: '9.0'\n",
+        "\n",
+        "importers:\n",
+        "\n",
+        "packages:\n",
+        "  a@1.0.0:\n",                          # 5
+        "    resolution: {integrity: sha512-a}\n",  # 6
+        "\n",
+        "  b@1.0.0: {}\n",
+        "\n",
+        "  a@1.0.0:\n",                          # 10
+        "    resolution: {integrity: sha512-a}\n",  # 11
+        "\n",
+        "snapshots:\n",
+        "  a@1.0.0: {}\n",
+        "\n",
+        "  a@1.0.0: {}\n",
+    ]
+    rendered = "".join(lines)
+    result = _sync_lockfile_importers_to_manifests(str(tmp_path), rendered, rendered)
+    assert result is not None
+    packages = result.split("packages:\n", 1)[1].split("snapshots:", 1)[0]
+    assert packages.count("a@1.0.0:") == 1
+    snapshots = result.split("snapshots:\n", 1)[1]
+    assert snapshots.count("a@1.0.0:") == 1
+    # a repeated key whose contents differ cannot be judged; fail closed
+    differing_lines = list(lines)
+    differing_lines[11] = differing_lines[11].replace("sha512-a", "sha512-DIFFERENT")
+    differing = "".join(differing_lines)
+    assert differing != rendered
+    assert _sync_lockfile_importers_to_manifests(str(tmp_path), differing, differing) is None
+
+
 def test_pnpm_lock_replays_the_workspace_pins_before_resolving_its_collision(tmp_path):
     """A lock collision can need fork ``pnpm-workspace`` overrides first.
 

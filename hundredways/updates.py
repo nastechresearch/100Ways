@@ -13567,6 +13567,60 @@ def _dependency_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
     return blocks
 
 
+def _dedupe_identical_lockfile_section_keys(
+    lines: list[str], section: str,
+) -> list[str] | None:
+    """Drop repeated identical blocks for the same key in a lock section.
+
+    Conflicted-hunk resolution at hunk granularity can re-insert unchanged
+    blocks a hunk happens to span that are also present outside the hunk
+    (git prints unchanged context as part of a conflicted region); pnpm
+    rejects any duplicate mapping key even when both copies are byte-for-byte
+    identical.  Repeated keys are dropped only when the repeated block is
+    identical (ignoring trailing blank separation); a key repeated with
+    differing content returns ``None`` so the caller fails closed.
+    """
+    spans = _lockfile_top_level_spans(lines)
+    if section not in spans:
+        return lines
+    start, end = spans[section]
+    segment = lines[start + 1:end]
+    key_re = re.compile(r"^  ('(?:[^']|'')*'|[^:\s][^:]*):")
+    out: list[str] = []
+    seen: dict[str, list[str]] = {}
+    index = 0
+    while index < len(segment):
+        line = segment[index]
+        key_match = key_re.match(line.rstrip("\n")) if line.strip() else None
+        if key_match is None:
+            out.append(line)
+            index += 1
+            continue
+        key = key_match.group(1)
+        if key.startswith("'"):
+            key = key[1:-1].replace("''", "'")
+        block_start = index
+        index += 1
+        while index < len(segment):
+            nested = segment[index]
+            if nested.startswith("  ") and not nested.startswith("   "):
+                if key_re.match(nested.rstrip("\n")):
+                    break
+            index += 1
+        block = segment[block_start:index]
+        comparable = list(block)
+        while comparable and not comparable[-1].strip():
+            comparable.pop()
+        rendered = "".join(comparable)
+        if key in seen:
+            if rendered == seen[key][0]:
+                continue  # identical repeat; drop it, keep one copy + separator
+            return None
+        seen[key] = [rendered]
+        out.extend(block)
+    return lines[:start + 1] + out + lines[end:]
+
+
 def _resolve_hunks_taking_ours_keep_manifest_deps(
     text: str, dst: str,
     pinned: tuple[tuple[str, str], ...] = (),
@@ -14122,6 +14176,17 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
         while insert_at > section_start and not lines[insert_at - 1].strip():
             insert_at -= 1
         lines = lines[:insert_at] + restored + ["\n"] + lines[insert_at:]
+
+    # Conflicted-hunk resolution replays a hunk's unchanged spans verbatim,
+    # which can re-insert a key that also sits outside the hunk; the restore
+    # pass above can likewise re-add a key a conflicted hunk already kept.
+    # pnpm refuses any duplicate mapping key, so collapse repeated identical
+    # blocks; a repeated key with differing content fails closed.
+    for section in ("packages", "snapshots"):
+        deduped = _dedupe_identical_lockfile_section_keys(lines, section)
+        if deduped is None:
+            return None
+        lines = deduped
 
     # The top-level overrides records are declarations too: pnpm compares
     # them against pnpm-workspace.yaml, so a clean merge that kept fork
