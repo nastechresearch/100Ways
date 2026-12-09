@@ -10838,6 +10838,62 @@ _LOCK_GLOB_FORK = (
 )
 
 
+def test_pnpm_lock_replays_the_workspace_pins_before_resolving_its_collision(tmp_path):
+    """A lock collision can need fork ``pnpm-workspace`` overrides first.
+
+    ``_sync_lockfile_importers_to_manifests`` rebuilds a lock's ``overrides``
+    section from ``pnpm-workspace.yaml`` and ``_resolve_pnpm_lock_divergence``
+    refuses to resolve without the fork's pinned overrides.  Both files collide
+    with upstream churn in the same replay, so the workspace file (fork-
+    preferred) must replay before ``pnpm-lock.yaml`` -- processing the lock
+    first fails closed on pins that would have merged in had the workspace
+    file been seen.  Regression for the release-plane watchdog collision on
+    pnpm-lock.yaml after upstream workspace churn.
+    """
+    rel_lock = "pnpm-lock.yaml"
+    rel_ws = "pnpm-workspace.yaml"
+    hermes = tmp_path / "hermes-agent"
+    hermes.mkdir()
+    subprocess.run(["git", "init", "-q", str(hermes)], check=True)
+    subprocess.run(["git", "-C", str(hermes), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(hermes), "config", "user.name", "t"], check=True)
+    hermes = str(hermes)
+    ws_base = "overrides:\n  lodash: 4.17.21\n"
+    ws_fork = (
+        "overrides:\n"
+        "  lodash: 4.17.21\n"
+        "  'glob@>=9': 14.0.3\n"
+        "  'minimatch@>=7': 11.0.4\n"
+    )
+    baseline = commit(hermes, {rel_lock: _LOCK_GLOB_BASE, rel_ws: ws_base},
+                      "upstream writes the lock")
+    commit(hermes, {rel_lock: _LOCK_GLOB_UPSTREAM}, "upstream bumps the lock")
+
+    dst = tmp_path / "branded"
+    dst.mkdir()
+    (dst / rel_lock).write_text(_LOCK_GLOB_UPSTREAM)
+    (dst / rel_ws).write_text(ws_base)
+    fork = tmp_path / "nastech-agent"
+    fork.mkdir()
+    (fork / rel_lock).write_text(_LOCK_GLOB_FORK)
+    (fork / rel_ws).write_text(ws_fork)
+    (fork / "manifest.json").write_text(json.dumps({"upstream_sha": baseline}))
+
+    for rel, group, deps in (
+        ("apps/desktop/package.json", "dependencies",
+         {"@playwright/test": "1.65.0", "@nastech/shared": "workspace:*"}),
+        ("tests-js/package.json", "devDependencies", {"@playwright/test": "1.65.0"}),
+    ):
+        path = dst / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({group: deps}))
+
+    _fixed, unresolved = _reconcile_fork_release_divergence(
+        str(dst), fork_root=str(fork), upstream_src=hermes)
+
+    assert unresolved == []
+
+
 def test_pnpm_lock_glob_collision_keeps_the_pinned_entry_and_parses(tmp_path):
     """The override's own packages/snapshots entries survive the collision."""
     import yaml

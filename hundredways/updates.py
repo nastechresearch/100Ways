@@ -14715,7 +14715,19 @@ def _reconcile_fork_release_divergence(
     baseline = baseline or fork_manifest_upstream_sha(fork_root) \
         or engine_baseline_sha(fork_root)
     fixed, collided = [], []
-    for rel in _walk_files(dst):
+    rels = _walk_files(dst)
+    # ``pnpm-lock.yaml`` processing runs ``_sync_lockfile_importers_to_manifests``
+    # which rebuilds the lock's ``overrides`` section from ``pnpm-workspace.yaml``
+    # and checks the fork's pinned overrides are present.  Replay
+    # ``pnpm-workspace.yaml`` first (it is fork-preferred) so those pins are in
+    # place before the lock's resolution reads them; otherwise a lock collision
+    # with upstream workspace churn can fail closed on pins that would have
+    # merged in had the workspace file been processed first.
+    pnpm_workspace_rel = "pnpm-workspace.yaml"
+    if _PNPM_LOCK_FILENAME in rels and pnpm_workspace_rel in rels:
+        rels.remove(pnpm_workspace_rel)
+        rels.insert(rels.index(_PNPM_LOCK_FILENAME), pnpm_workspace_rel)
+    for rel in rels:
         if not rel.startswith(_FORK_MERGE_PREFIXES):
             continue
         if rel == _PNPM_DEPS_HASH_REL.replace(os.sep, "/"):
