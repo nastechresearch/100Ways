@@ -11273,6 +11273,93 @@ def test_the_darwin_handoff_seam_resolves_its_collision_fork_side(tmp_path):
     assert "releases/download" in text
 
 
+def test_the_docs_search_monitor_collision_resolves_fork_side(tmp_path):
+    """The fork's docs-search monitor owns its repository identity outright.
+
+    Upstream renamed the monitored repository and the docs origin in the very
+    lines the fork had already branded; the fork's side is the documented answer
+    for the collided region, and the rest of the workflow unions as usual.
+    """
+    rel = ".github/workflows/docs-search-monitor.yml"
+    base = (
+        "name: Docs Search Monitor\n"
+        "\n"
+        "on:\n"
+        "  schedule:\n"
+        "    - cron: '17 */6 * * *'\n"
+        "\n"
+        "jobs:\n"
+        "  probe:\n"
+        "    if: github.repository == 'NostechResearch/old-name'\n"
+        "    runs-on: ubuntu-latest\n"
+    )
+    upstream = base.replace("NostechResearch/old-name", "NousResearch/hermes-agent")
+    fork = base.replace("NostechResearch/old-name", "NastechResearch/nastech-agent")
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork_root, upstream_src=hermes)
+
+    assert unresolved == []
+    assert fixed == [rel]
+    text = (Path(dst) / rel).read_text()
+    assert "github.repository == 'NastechResearch/nastech-agent'" in text
+    assert "NousResearch/hermes-agent" not in text
+    assert "<<<<<<<" not in text
+
+
+def test_the_macos_artifact_record_collision_resolves_fork_side(tmp_path):
+    """The fork's macOS update-ZIP owner-writeability fix is the fork's release fix.
+
+    Upstream's older copy of the artifact-record test predates the Squirrel.Mac
+    owner-writeability fix; both sides rewrote the same identity region, and the
+    fork's side -- fix included -- is the answer.
+    """
+    rel = "tests/scripts/test_macos_channel_artifact_record.py"
+    base = (
+        'IDENTITY = "ai.nousresearch.test"\n'
+        'PAYLOAD = "Product.app/Contents/Resources/payload/"\n'
+    )
+    upstream = (
+        'IDENTITY = "ai.hermes.test"\n'
+        'PAYLOAD = "Product.app/Contents/Resources/payload/"\n'
+    )
+    fork = (
+        'IDENTITY = "ai.nastech.test"\n'
+        'PAYLOAD = "Product.app/Contents/Resources/payload/"\n'
+        'OWNER_WRITABLE = [\n'
+        "    (PAYLOAD, 0o755, b\"\"),\n"
+        "]\n"
+    )
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork_root, upstream_src=hermes)
+
+    assert unresolved == []
+    assert fixed == [rel]
+    text = (Path(dst) / rel).read_text()
+    assert 'IDENTITY = "ai.nastech.test"' in text
+    assert "OWNER_WRITABLE" in text
+    assert "<<<<<<<" not in text
+
+
+def test_the_fork_pin_plane_files_resolve_fork_side(tmp_path):
+    """The fork's dependency-pin plane files are fork-preferred release-plane paths.
+
+    ``pnpm-workspace.yaml`` collided with upstream rewrites of the same override
+    region and resolves to the fork's pin side.  ``pnpm-lock.yaml`` is deliberately
+    absent from that table: its dedicated resolver owns the lock and stays
+    fail-closed on drift, which is what the lock-collision tests pin down.
+    """
+    assert "pnpm-workspace.yaml" in updates._FORK_PREFERRED_DIVERGENCE_FILES
+    assert "pnpm-lock.yaml" not in updates._FORK_PREFERRED_DIVERGENCE_FILES
+    assert ".github/workflows/docs-search-monitor.yml" in updates._FORK_PREFERRED_DIVERGENCE_FILES
+    assert "tests/scripts/test_macos_channel_artifact_record.py" in (
+        updates._FORK_PREFERRED_DIVERGENCE_FILES
+    )
+
+
 def test_an_off_table_body_collision_still_fails_the_sync(tmp_path):
     """The policy table names the fork's owned plane and nothing else; a
     collision in any other release-plane path stays fail-closed."""

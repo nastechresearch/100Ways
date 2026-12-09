@@ -12956,6 +12956,7 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     # so an upstream deletion of that region must not silently drop them.
     ".github/workflows/tests-os.yml",
     ".github/workflows/windows-install-update-e2e.yml",
+    ".github/workflows/docs-search-monitor.yml",
     "scripts/bundles/release_artifacts.py",
     "scripts/releases/channel_publish.py",
     "scripts/releases/channel_releases.py",
@@ -12968,6 +12969,16 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     "tests/scripts/test_release_lanes.py",
     "tests/scripts/test_stable_release.py",
     "tests/scripts/test_release_version_from_ref.py",
+    # The macOS update-ZIP owner-writeability fix (#138659) is the fork's own
+    # release fix; upstream's older copy of this test predates it, so the fork's
+    # side is the answer when both rewrote the same region.
+    "tests/scripts/test_macos_channel_artifact_record.py",
+    # The fork owns the dependency-pin plane outright: its security pins
+    # (glob/minimatch) and its published-UI line are deliberate fork edits, so
+    # a fork-vs-upstream rewrite of the same workspace region resolves to the
+    # fork.  ``pnpm-lock.yaml`` itself stays with its dedicated resolver, which
+    # is fail-closed on exactly the drift those tests pin down.
+    "pnpm-workspace.yaml",
     # The fork's canary policy keeps Termux on (its lanes.py is fork-preferred
     # above); upstream's graph test now asserts the opposite, so the fork's
     # copy wins its hunks.
