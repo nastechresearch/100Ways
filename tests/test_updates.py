@@ -127,6 +127,7 @@ from hundredways.updates import (
     _reconcile_js_check_skip_containment,
     _reconcile_pm_wire_write_resilience,
     _reconcile_pnpm_lock_final_sync,
+    _reconcile_pnpm_minimum_release_age_exclusions,
     _reconcile_shared_named_export_order,
     _reconcile_signing_gated_defaults,
     _reconcile_ui_tui_import_order,
@@ -10874,6 +10875,37 @@ def test_identical_duplicate_lockfile_keys_are_collapsed_but_differing_ones_fail
     differing = "".join(differing_lines)
     assert differing != rendered
     assert _sync_lockfile_importers_to_manifests(str(tmp_path), differing, differing) is None
+
+
+def test_pnpm_minimum_release_age_exclusions_are_added_without_dropping_fork_entries(tmp_path):
+    """Upstream exemptions inside fork-preferred conflicted hunks still matter.
+
+    The fork-preferred replay can keep the fork's ``minimumReleaseAgeExclude``
+    entries while the generated lock carries upstream packages whose publish
+    time is inside ``minimumReleaseAge``; pnpm rejects those lockfile entries
+    unless the upstream exemption is present.  Fork-local entries are kept.
+    """
+    workspace = tmp_path / "pnpm-workspace.yaml"
+    workspace.write_text(
+        "minimumReleaseAge: 20160\n"
+        "minimumReleaseAgeExclude:\n"
+        "  - electron@44.10.2  # keep\n"
+        "  - pele@1.13.0  # keep\n"
+        "  - tar@7.5.24  # keep fork copy\n"
+        "\n"
+        "overrides:\n"
+        "  lodash: 4.18.1\n",
+        encoding="utf-8",
+    )
+    changed = _reconcile_pnpm_minimum_release_age_exclusions(str(tmp_path))
+    assert changed == ["pnpm-workspace.yaml"]
+    rendered = workspace.read_text(encoding="utf-8")
+    assert "electron@44.10.2" in rendered
+    assert "pele@1.13.0" in rendered
+    assert rendered.count("tar@7.5.24") == 1  # existing key is not duplicated
+    assert "@nastech-research/ui@0.19.2" in rendered
+    # idempotent
+    assert _reconcile_pnpm_minimum_release_age_exclusions(str(tmp_path)) == []
 
 
 def test_pnpm_lock_replays_the_workspace_pins_before_resolving_its_collision(tmp_path):

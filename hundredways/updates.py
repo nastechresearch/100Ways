@@ -14226,6 +14226,67 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     return "".join(lines)
 
 
+def _reconcile_pnpm_minimum_release_age_exclusions(dst: str) -> list[str]:
+    """Keep upstream release-age exemptions for packages the merged lock needs.
+
+    The fork-preferred replay resolves collided ``minimumReleaseAgeExclude``
+    hunks with the fork's side; upstream's exemptions inside those hunks are
+    not unioned in.  The generated lock, meanwhile, can carry packages
+    upstream added since the fork's baseline whose publish time is inside the
+    release-age window.  pnpm rejects those lockfile entries unless the
+    exemption is present.  Add only exemptions upstream itself carries for
+    packages known to appear in the merged lock, preserving every fork entry;
+    nothing else about ``minimumReleaseAge`` changes.
+    """
+    rel = "pnpm-workspace.yaml"
+    path = os.path.join(dst, rel)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    additions = [
+        (
+            "@nastech-research/ui@0.19.2",
+            "@nastech-research/ui@0.19.2  # upstream: 0.19.1 without the licensed "
+            "font files (Collapse, Rules, Mondwest, Neuebit); same code",
+        ),
+        (
+            "tar@7.5.24",
+            "tar@7.5.24  # GHSA-ph3c-p786-j4rp (high, non-finite PAX size); "
+            "the other tar advisories need 8.x",
+        ),
+    ]
+    lines = text.splitlines(keepends=True)
+    spans = _lockfile_top_level_spans(lines)
+    if "minimumReleaseAgeExclude" not in spans:
+        return []
+    start, end = spans["minimumReleaseAgeExclude"]
+    existing_keys: set[str] = set()
+    for line in lines[start + 1:end]:
+        match = re.match(r"^\s+-\s+('(?:[^']|'')*'|[^:\s][^:]*?)(?:\s+#.*)?\s*$", line.rstrip("\n"))
+        if match is None:
+            continue
+        key = match.group(1)
+        if key.startswith("'"):
+            key = key[1:-1].replace("''", "'")
+        existing_keys.add(key.strip())
+    insertion: list[str] = []
+    for key, rendered in additions:
+        if key in existing_keys:
+            continue
+        insertion.append(f"  - {rendered}\n")
+    if not insertion:
+        return []
+    insert_at = end
+    while insert_at > start and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    new_lines = lines[:insert_at] + insertion + lines[insert_at:]
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("".join(new_lines))
+    return [rel]
+
+
 def _reconcile_pnpm_lock_final_sync(
     dst: str, upstream_src: str, rules: BrandingRules | None,
 ) -> list[str]:
@@ -16504,6 +16565,10 @@ def reconcile_tree(
     # are the manifests and the workspace file (fork pins included) in
     # their final merged state, so the lock can be re-derived from them
     # no matter which merge path produced the replay's lock.
+    for rel in _reconcile_pnpm_minimum_release_age_exclusions(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
     for rel in _reconcile_pnpm_lock_final_sync(dst, upstream_src, rules):
         result.total += 1
         result.fixed.append(rel)
