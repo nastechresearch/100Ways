@@ -14327,12 +14327,35 @@ def _reconcile_pnpm_minimum_release_age_exclusions(dst: str) -> list[str]:
     return [rel]
 
 
+def _workspace_packages_span(lines: list[str]) -> tuple[int, int] | None:
+    """Line span of the ``packages:`` block in a pnpm-workspace.yaml.
+
+    ``_lockfile_top_level_spans`` only recognizes block keys (``key:`` with
+    nothing after it), so scalar keys such as ``minimumReleaseAge: 20160``
+    would extend the span past the real block end and land insertions
+    inside later mappings.  A top-level key here is any column-0 ``key:``.
+    """
+    start: int | None = None
+    for index, line in enumerate(lines):
+        if re.match(r"^packages:\s*$", line.rstrip("\n")):
+            start = index
+            break
+        if re.match(r"^[^:\s#][^:]*:(\s|$)", line):
+            return None
+    if start is None:
+        return None
+    for index in range(start + 1, len(lines)):
+        if re.match(r"^[^:\s#][^:]*:(\s|$)", lines[index]):
+            return start, index
+    return start, len(lines)
+
+
 def _pnpm_workspace_package_entries(lines: list[str]) -> list[tuple[str, str]]:
     """(unquoted value, raw entry text) for each ``packages:`` list item."""
-    spans = _lockfile_top_level_spans(lines)
-    if "packages" not in spans:
+    span = _workspace_packages_span(lines)
+    if span is None:
         return []
-    start, end = spans["packages"]
+    start, end = span
     entries: list[tuple[str, str]] = []
     for line in lines[start + 1:end]:
         match = re.match(r"^(\s+)-\s+('(?:[^']|'')*'|\"(?:[^\"\\]|\\.)*\"|[^:\s#][^#]*?)\s*(?:#.*)?\n?$", line)
@@ -14388,8 +14411,10 @@ def _reconcile_pnpm_workspace_exclusions(dst: str, upstream_src: str) -> list[st
     ]
     if not missing:
         return []
-    spans = _lockfile_top_level_spans(dst_lines)
-    start, end = spans["packages"]
+    span = _workspace_packages_span(dst_lines)
+    if span is None:
+        return []
+    start, end = span
     indent_match = re.match(r"^(\s+)-", dst_entries[0][1])
     indent = indent_match.group(1) if indent_match else "  "
     insertion: list[str] = []

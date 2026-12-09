@@ -10963,6 +10963,14 @@ def test_pnpm_workspace_exclusions_survive_the_fork_preferred_replay(tmp_path):
         "  - ui-tui\n"
         "  - web\n"
         "\n"
+        "engineStrict: true\n"
+        "\n"
+        "# Minutes (14 days). Checked whenever the lockfile is resolved.\n"
+        "minimumReleaseAge: 20160\n"
+        "# Exemptions are exact `name@version` entries, one per line.\n"
+        "minimumReleaseAgeExclude:\n"
+        "  - electron@44.10.2  # keep\n"
+        "\n"
         "overrides:\n"
         "  lodash: 4.18.1\n",
         encoding="utf-8",
@@ -10989,6 +10997,8 @@ def test_pnpm_workspace_exclusions_survive_the_fork_preferred_replay(tmp_path):
     assert "!apps/legacy-docs" in parsed["packages"]
     assert "some-upstream-only-member" not in parsed["packages"]
     assert parsed["overrides"] == {"lodash": "4.18.1"}  # fork pin untouched
+    assert parsed["minimumReleaseAge"] == 20160
+    assert parsed["minimumReleaseAgeExclude"] == ["electron@44.10.2"]
     # idempotent
     assert _reconcile_pnpm_workspace_exclusions(str(dst), str(upstream)) == []
 
