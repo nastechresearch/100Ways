@@ -128,6 +128,7 @@ from hundredways.updates import (
     _reconcile_pm_wire_write_resilience,
     _reconcile_pnpm_lock_final_sync,
     _reconcile_pnpm_minimum_release_age_exclusions,
+    _reconcile_npmrc_min_release_age_exclude_brand,
     _reconcile_shared_named_export_order,
     _reconcile_signing_gated_defaults,
     _reconcile_ui_tui_import_order,
@@ -10875,6 +10876,31 @@ def test_identical_duplicate_lockfile_keys_are_collapsed_but_differing_ones_fail
     differing = "".join(differing_lines)
     assert differing != rendered
     assert _sync_lockfile_importers_to_manifests(str(tmp_path), differing, differing) is None
+
+
+def test_npmrc_min_release_age_exclude_brands_scoped_package_value(tmp_path):
+    """Comment-locked .npmrc keeps directives byte-identical except a scoped
+    package name in min-release-age-exclude[] that would otherwise leak
+    upstream branding into the candidate."""
+    npmrc = tmp_path / "apps" / "docs" / ".npmrc"
+    npmrc.parent.mkdir(parents=True)
+    npmrc.write_text(
+        "# keep comment @nous-research/image-size byte-identical\n"
+        "min-release-age-exclude[]=@nous-research/image-size\n"
+        "min-release-age-exclude[]=mermaid\n"
+        "other-directive=@nous-research/image-size\n",
+        encoding="utf-8",
+    )
+    changed = _reconcile_npmrc_min_release_age_exclude_brand(
+        str(tmp_path), BrandingRules())
+    assert changed == ["apps/docs/.npmrc"]
+    rendered = npmrc.read_text(encoding="utf-8")
+    assert "min-release-age-exclude[]=@nastech-research/image-size\n" in rendered
+    assert "min-release-age-exclude[]=mermaid\n" in rendered
+    assert "other-directive=@nous-research/image-size\n" in rendered
+    assert "# keep comment @nous-research/image-size byte-identical\n" in rendered
+    assert _reconcile_npmrc_min_release_age_exclude_brand(
+        str(tmp_path), BrandingRules()) == []
 
 
 def test_pnpm_minimum_release_age_exclusions_are_added_without_dropping_fork_entries(tmp_path):

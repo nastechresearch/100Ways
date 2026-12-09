@@ -14226,6 +14226,46 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     return "".join(lines)
 
 
+def _reconcile_npmrc_min_release_age_exclude_brand(dst: str, rules: BrandingRules) -> list[str]:
+    """Brand scoped package names on npmrc release-age exemption directives.
+
+    ``.npmrc`` comment-locked branding intentionally leaves directives byte-
+    identical; a ``min-release-age-exclude[]`` value can nevertheless name an
+    upstream-scoped package.  Rename only that value through the branding
+    rules, preserving every other directive and comment byte-for-byte.
+    """
+    changed: list[str] = []
+    prefix = "min-release-age-exclude[]="
+    for rel in _walk_files(dst):
+        if not rel.endswith(".npmrc"):
+            continue
+        path = os.path.join(dst, rel)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        lines = text.splitlines(keepends=True)
+        out: list[str] = []
+        file_changed = False
+        for line in lines:
+            body = line.rstrip("\r\n")
+            ending = line[len(body):]
+            if body.startswith(prefix):
+                value = body[len(prefix):]
+                rewritten = rules.transform_text(value)
+                if rewritten != value:
+                    line = prefix + rewritten + ending
+                    file_changed = True
+            out.append(line)
+        if not file_changed:
+            continue
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write("".join(out))
+        changed.append(rel.replace(os.sep, "/"))
+    return sorted(changed)
+
+
 def _reconcile_pnpm_minimum_release_age_exclusions(dst: str) -> list[str]:
     """Keep upstream release-age exemptions for packages the merged lock needs.
 
@@ -16565,6 +16605,10 @@ def reconcile_tree(
     # are the manifests and the workspace file (fork pins included) in
     # their final merged state, so the lock can be re-derived from them
     # no matter which merge path produced the replay's lock.
+    for rel in _reconcile_npmrc_min_release_age_exclude_brand(dst, rules or BrandingRules()):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
     for rel in _reconcile_pnpm_minimum_release_age_exclusions(dst):
         result.total += 1
         if rel not in result.fixed:
