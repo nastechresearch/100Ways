@@ -12955,6 +12955,10 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     ".github/workflows/tests-os.yml",
     ".github/workflows/windows-install-update-e2e.yml",
     ".github/workflows/docs-search-monitor.yml",
+    # The fork's docs-site-checks workflow drives the site checks through the
+    # fork's own just recipes; upstream moved the same workflow onto direct
+    # python/npm invocations, so the fork's side wins the collided hunks.
+    ".github/workflows/docs-site-checks.yml",
     "scripts/bundles/release_artifacts.py",
     "scripts/releases/channel_publish.py",
     "scripts/releases/channel_releases.py",

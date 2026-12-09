@@ -11308,6 +11308,55 @@ def test_the_docs_search_monitor_collision_resolves_fork_side(tmp_path):
     assert "<<<<<<<" not in text
 
 
+def test_the_docs_site_checks_collision_resolves_fork_side(tmp_path):
+    """The fork's docs-site-checks workflow owns its just-recipe drive.
+
+    Upstream moved the same workflow's install step off the fork's ``just
+    docs-install`` recipe onto a direct npm invocation; both sides rewrote the
+    same step region, and the fork's side is the documented answer for the
+    collided hunk while the rest of the workflow unions as usual.
+    """
+    rel = ".github/workflows/docs-site-checks.yml"
+    base = (
+        "name: Docs Site Checks\n"
+        "\n"
+        "on:\n"
+        "  workflow_call:\n"
+        "    inputs:\n"
+        "      commit:\n"
+        "        description: Commit to test and build. Empty keeps the triggering commit.\n"
+        "        type: string\n"
+        "        default: ''\n"
+        "\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "\n"
+        "jobs:\n"
+        "  docs-site-checks:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    timeout-minutes: 20\n"
+        "    steps:\n"
+        "      - name: Install website dependencies\n"
+        "        run: just docs-install\n"
+    )
+    upstream = base.replace("just docs-install", "npm ci --prefix website")
+    fork = base.replace(
+        "just docs-install",
+        "just docs-install -- --frozen-lockfile",
+    )
+    dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork_root, upstream_src=hermes)
+
+    assert unresolved == []
+    assert fixed == [rel]
+    text = (Path(dst) / rel).read_text()
+    assert "just docs-install -- --frozen-lockfile" in text
+    assert "npm ci --prefix website" not in text
+    assert "<<<<<<<" not in text
+
+
 def test_the_macos_artifact_record_collision_resolves_fork_side(tmp_path):
     """The fork's macOS update-ZIP owner-writeability fix is the fork's release fix.
 
@@ -11355,6 +11404,7 @@ def test_the_fork_pin_plane_files_resolve_fork_side(tmp_path):
     assert "pnpm-workspace.yaml" in updates._FORK_PREFERRED_DIVERGENCE_FILES
     assert "pnpm-lock.yaml" not in updates._FORK_PREFERRED_DIVERGENCE_FILES
     assert ".github/workflows/docs-search-monitor.yml" in updates._FORK_PREFERRED_DIVERGENCE_FILES
+    assert ".github/workflows/docs-site-checks.yml" in updates._FORK_PREFERRED_DIVERGENCE_FILES
     assert "tests/scripts/test_macos_channel_artifact_record.py" in (
         updates._FORK_PREFERRED_DIVERGENCE_FILES
     )
