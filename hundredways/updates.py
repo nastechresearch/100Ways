@@ -5393,11 +5393,9 @@ _PAGES_DEPLOY_SITE_NEW_1 = """\
       - 'skills/**'
 """
 _PAGES_DEPLOY_SITE_OLD_2 = """\
-          HTML
           # llms.txt / llms-full.txt are also published at the site root
 """
 _PAGES_DEPLOY_SITE_NEW_2 = """\
-          HTML
           # The fork's release control plane lives in the repository tree
           # (scripts/releases/ghpages.py commits it via the Contents API) and
           # is published by this very build, so ChannelReader speaks the same
