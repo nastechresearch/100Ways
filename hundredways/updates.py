@@ -26,6 +26,7 @@ import ast
 import difflib
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import re
@@ -1720,7 +1721,8 @@ _BRAND_NAMED_IMPORT_RE = re.compile(
 def _sort_brand_named_import_blocks(text: str) -> str:
     """Sort names inside ``import { ... } from '...'`` blocks (natural, ascending).
 
-    ``perfectionist/sort-named-imports`` is an error in the shared lint config.
+    ``perfectionist/sort-named-imports`` is an error in the shared lint config
+    and sorts by the local binding name (the alias, not the imported name).
     The rename moves names across the collator order (``isHermesCloudUrl``
     sorts after ``HERMES_CLOUD_MANAGED`` upstream, ``isNastechCloudUrl``
     before ``NASTECH_CLOUD_MANAGED`` once branded), and fork-authored blocks
@@ -1736,7 +1738,7 @@ def _sort_brand_named_import_blocks(text: str) -> str:
 
         def sort_key(entry: str) -> tuple:
             base = re.sub(r"^type\s+", "", entry)
-            return (_brand_natural_key(base.split(" as ")[0].strip()), entry)
+            return (_brand_natural_key(base.split(" as ")[-1].strip()), entry)
 
         if len(entries) < 2:
             return match.group(0)
@@ -1793,13 +1795,13 @@ def _reconcile_desktop_overview_link_expectation(dst: str) -> list[str]:
 
     Upstream's group-chat test expects the link button to be named by its
     fixture URL (``nousresearch.com/release``).  The pane derives the
-    button title as the fixture href's hostname+path (``linkLabel``), and
-    branding now maps the fixture host directly
-    (``nousresearch.com`` -> ``nastechresearch.com``), so the branded
-    expectation already matches the rendered name.  Expectations written
-    under the older Pages mapping (host-only ``github.io/release`` or the
-    ``github.io/nastech-agent/release`` rewrite) are rewritten to the
-    current form; fail closed when no known form ships.
+    button title as the fixture href's hostname+path (``linkLabel``).
+    ``_reconcile_domains`` runs before this rule and migrates the fixture
+    URL to the Pages form (``nastechresearch.github.io/nastech-agent/
+    release``), but the escaped regex literal only gains the host
+    (``nastechresearch\\.github\\.io\\/release``), so the expectation is
+    rewritten to the fixture's full path; fail closed when neither form
+    ships.
     """
     rel = "apps/desktop/src/app/redesign/overview-pane.test.tsx"
     path = os.path.join(dst, *rel.split("/"))
@@ -1807,22 +1809,18 @@ def _reconcile_desktop_overview_link_expectation(dst: str) -> list[str]:
         return []
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
-    current = r"/nastechresearch\.com\/release/"
-    legacy = (
-        r"/nastechresearch\.github\.io\/nastech-agent\/release/",
-        r"/nastechresearch\.github\.io\/release/",
-    )
-    present = [form for form in legacy if form in text]
-    if current in text and not present:
+    old = r"/nastechresearch\.github\.io\/release/"
+    new = r"/nastechresearch\.github\.io\/nastech-agent\/release/"
+    if new in text and old not in text:
         return []
-    if len(present) == 1 and current not in text and text.count(present[0]) == 1:
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text.replace(present[0], current, 1))
-        return [rel]
-    raise ValueError(
-        f"{rel} carries neither the branded-fixture link expectation nor "
-        "its host-only predecessor; re-derive the anchor from upstream's "
-        "current overview-pane test instead of weakening the assertion.")
+    if text.count(old) != 1 or new in text:
+        raise ValueError(
+            f"{rel} carries neither the branded-fixture link expectation nor "
+            "its host-only predecessor; re-derive the anchor from upstream's "
+            "current overview-pane test instead of weakening the assertion.")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text.replace(old, new, 1))
+    return [rel]
 
 
 def _reconcile_ui_tui_import_order(dst: str) -> list[str]:
@@ -4878,24 +4876,26 @@ def _reconcile_ci_runner_budgets(dst: str) -> list[str]:
     text = _reconcile_budget_read(dst, rel)
     if text is not None:
         updated = text
-        slice_env = "          NASTECH_TEST_SLICE: ${{ matrix.slice || '' }}\n"
-        # Scope the presence check to the ``os-tests`` step's env block: the
-        # ``e2e-windows`` job below already sets ``NASTECH_TEST_FILE_TIMEOUT``,
-        # so a whole-file "is the token present?" test is always false and the
-        # Windows-only row silently kept the 300 s per-file default (the
-        # desktop-update hand-off file was SIGKILLed there).  The ``slice_env``
-        # anchor is unique to the ``os-tests`` step, and the injected block is
+        # The os-tests and os-tests-win-arm64 run steps: their Windows rows
+        # drive the desktop-update hand-off on the free 4-core image and need
+        # the same 900 s per-file cap the e2e-windows lane already uses, or
+        # the hand-off file is SIGKILLed at the 300 s default.  Each workers
+        # line anchors its own step's env block (the e2e-windows job further
+        # down carries the literal '16' too, but its env already sets the cap
+        # and the win-arm64 step comes first), and the injected block is
         # matched verbatim, so this is a fixed point once applied.
-        file_timeout_env = (
-            slice_env
-            + "          # e2e-windows already runs NASTECH_TEST_FILE_TIMEOUT=900 on the\n"
-            "          # same 4-core image; the Windows-only row needs the same headroom\n"
-            "          # (its desktop-update hand-off file was killed at the 300 s\n"
-            "          # default). Harmless for the macOS rows.\n"
-            "          NASTECH_TEST_FILE_TIMEOUT: '900'\n"
-        )
-        if file_timeout_env not in updated and slice_env in updated:
-            updated = updated.replace(slice_env, file_timeout_env)
+        for workers_env in (
+            "          NASTECH_TEST_WORKERS: ${{ matrix.workers }}\n",
+            "          NASTECH_TEST_WORKERS: '16'\n",
+        ):
+            boosted = (
+                workers_env
+                + "          # Free 4-core runner: the desktop-update hand-off file needs\n"
+                "          # the same 900 s per-file cap e2e-windows already uses.\n"
+                "          NASTECH_TEST_FILE_TIMEOUT: '900'\n"
+            )
+            if boosted not in updated and workers_env in updated:
+                updated = updated.replace(workers_env, boosted, 1)
         if updated != text:
             _reconcile_budget_write(dst, rel, updated)
             fixed.append(rel)
@@ -4904,25 +4904,17 @@ def _reconcile_ci_runner_budgets(dst: str) -> list[str]:
     text = _reconcile_budget_read(dst, rel)
     if text is not None:
         updated = text.replace(
-            "    # A typical run is ~17 min; one slow runner took 28 min for the same work "
-            "(run 36295230146).\n"
-            "    timeout-minutes: 75\n",
-            "    # Upstream runs this on a 32-core windows-latest image (~17 min). This\n"
-            "    # repo only has the free 4-core windows-latest, where the per-install Node\n"
-            "    # dependency build is the long pole (one install already exceeded 25 min\n"
-            "    # at 6-way worker contention). The lane needs both a lower worker count\n"
-            "    # and a larger wall-clock budget than upstream's comment assumes.\n"
-            "    timeout-minutes: 120\n",
+            "    timeout-minutes: 45\n"
+            "    strategy:\n",
+            "    # Upstream measures the longest journey at ~18 min on 4 vCPU; this\n"
+            "    # repo's free windows-latest is the same 4-core SKU but noisier, so\n"
+            "    # the per-journey wall clock doubles upstream's bound.\n"
+            "    timeout-minutes: 90\n"
+            "    strategy:\n",
         )
         updated = updated.replace(
-            "          # One journey per file, all in parallel (each is mostly network + subprocess "
-            "wait).\n"
-            "          NASTECH_TEST_WORKERS: '6'\n",
-            "          # One journey per file, in parallel (each is mostly network +\n"
-            "          # subprocess wait). Upstream runs 6 on a 32-core host; on the free\n"
-            "          # 4-core windows-latest 6 concurrent installs starve each other's\n"
-            "          # npm ci / native build. Match the runner's core count.\n"
-            "          NASTECH_TEST_WORKERS: '4'\n",
+            "NASTECH_TEST_FILE_TIMEOUT: '2400'",
+            "NASTECH_TEST_FILE_TIMEOUT: '3600'",
         )
         if updated != text:
             _reconcile_budget_write(dst, rel, updated)
@@ -5401,11 +5393,9 @@ _PAGES_DEPLOY_SITE_NEW_1 = """\
       - 'skills/**'
 """
 _PAGES_DEPLOY_SITE_OLD_2 = """\
-          HTML
           # llms.txt / llms-full.txt are also published at the site root
 """
 _PAGES_DEPLOY_SITE_NEW_2 = """\
-          HTML
           # The fork's release control plane lives in the repository tree
           # (scripts/releases/ghpages.py commits it via the Contents API) and
           # is published by this very build, so ChannelReader speaks the same
@@ -7174,7 +7164,79 @@ _HANDOFF_SMOKE_TEST_EDITS = (
     (_HANDOFF_SMOKE_TEST_OLD_10, _HANDOFF_SMOKE_TEST_NEW_10),
     (_HANDOFF_SMOKE_TEST_OLD_11, _HANDOFF_SMOKE_TEST_NEW_11),
     (_HANDOFF_SMOKE_TEST_OLD_12, _HANDOFF_SMOKE_TEST_NEW_12),
-    (_HANDOFF_SMOKE_TEST_OLD_13, _HANDOFF_SMOKE_TEST_NEW_13),
+    (_HANDOFF_SMOKE_TEST_OLD_13, _HANDOFF_SMOKE_TEST_NEW_13),    (
+        r'''@pytest.mark.parametrize('arch,appimage_arch', [('x64', 'x86_64'), ('arm64', 'arm64')])
+def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, r2_server, arch, appimage_arch):  # health: allow F811 -- pytest injects the imported r2_server fixture by parameter name
+    env = transport_env(tmp_path, r2_server, commit=False)
+    release = tmp_path / 'apps/desktop/release'
+    release.mkdir(parents=True)
+    target = f'linux-{arch}'
+    filename = f'NastechBundled-0.28.0-linux-{appimage_arch}.AppImage'
+    payload = b'AppImage transport fixture only'
+    (release / filename).write_bytes(payload)
+    (release / ('canary-linux.yml' if arch == 'x64' else 'canary-linux-arm64.yml')).write_bytes(b'version: fixture\n')
+    jobs = _workflow()['jobs']
+    (stage,) = [step for step in jobs[linux_builds(jobs)[target]]['steps']
+                if 'scripts.releases.handoff stage' in step.get('run', '')]
+    staged = shell_step(tmp_path, r2_server, '', '', {**env, 'NASTECH_ARCHIVE_TAG': TAG, 'TARGET': target},
+                        script=stage['run'])
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+
+    # Public smoke must validate and fetch the exact arch-pinned AppImage without R2 credentials.
+    validate_step = smoke_workflow()['jobs']['validate']['steps'][0]['run']
+    for bad in ('linux/x64/zip', 'linux/arm64/dmg', 'linux/riscv64/appimage'):
+        assert shell_step(tmp_path, r2_server, '', '', {'TARGET': bad}, script=validate_step).returncode != 0
+    assert shell_step(tmp_path, r2_server, '', '', {'TARGET': f'linux/{arch}/appimage'}, script=validate_step).returncode == 0
+
+    public_env = {key: '' if key.startswith('CLOUDFLARE_') else value for key, value in env.items()}
+    public_env.update(PLATFORM='linux', ARCH=arch, FORMAT='appimage')
+    r2_server.requests.clear()
+    result = shell_step(tmp_path, r2_server, '', '', public_env, script=smoke_fetch_script())
+    assert result.returncode == 0, result.stdout + result.stderr
+    selected = Path((tmp_path / 'output').read_text(encoding='utf-8-sig').strip().removeprefix('path='))
+    assert selected.name == filename and selected.read_bytes() == payload
+    witness = json.loads((tmp_path / 'smoke/out/download.json').read_text(encoding='utf-8-sig'))
+    assert witness['commit'] == SHA and witness['artifact']['sha256'] == hashlib.sha256(payload).hexdigest()
+    assert all(method == 'GET' and 'Authorization' not in headers for method, _, headers in r2_server.requests)
+''',
+        r'''@pytest.mark.parametrize('arch,appimage_arch', [('x64', 'x86_64'), ('arm64', 'arm64')])
+def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, release_store, arch, appimage_arch):
+    env = handoff_env(tmp_path, release_store, commit=False)
+    release = tmp_path / 'apps/desktop/release'
+    release.mkdir(parents=True)
+    target = f'linux-{arch}'
+    filename = f'NastechBundled-0.28.0-linux-{appimage_arch}.AppImage'
+    payload = b'AppImage transport fixture only'
+    (release / filename).write_bytes(payload)
+    (release / ('canary-linux.yml' if arch == 'x64' else 'canary-linux-arm64.yml')).write_bytes(b'version: fixture\n')
+    jobs = _workflow()['jobs']
+    (stage,) = [step for step in jobs[linux_builds(jobs)[target]]['steps']
+                if 'scripts.releases.handoff stage' in step.get('run', '')]
+    staged = shell_step(tmp_path, None, '', '', {**env, 'NASTECH_ARCHIVE_TAG': TAG, 'TARGET': target},
+                        script=stage['run'], store=release_store)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+
+    # Public smoke must validate and fetch the exact arch-pinned AppImage without R2 credentials.
+    validate_step = smoke_workflow()['jobs']['validate']['steps'][0]['run']
+    for bad in ('linux/x64/zip', 'linux/arm64/dmg', 'linux/riscv64/appimage'):
+        assert shell_step(tmp_path, None, '', '', {'TARGET': bad}, script=validate_step).returncode != 0
+    assert shell_step(tmp_path, None, '', '', {'TARGET': f'linux/{arch}/appimage'}, script=validate_step).returncode == 0
+
+    fetch_env = {**env, 'PLATFORM': 'linux', 'ARCH': arch, 'FORMAT': 'appimage'}
+    before = len(release_store.calls())
+    result = shell_step(tmp_path, None, '', '', fetch_env, script=smoke_fetch_script(), store=release_store)
+    assert result.returncode == 0, result.stdout + result.stderr
+    selected = Path((tmp_path / 'output').read_text(encoding='utf-8-sig').strip().removeprefix('path='))
+    assert selected.name == filename and selected.read_bytes() == payload
+    witness = json.loads((tmp_path / 'smoke/out/download.json').read_text(encoding='utf-8-sig'))
+    assert witness['commit'] == SHA and witness['artifact']['sha256'] == hashlib.sha256(payload).hexdigest()
+    reads = release_store.calls()[before:]
+    assert reads, 'the smoke fetch never reached the release store'
+    assert all('-X' not in call for call in reads), reads
+''',
+    ),
+
+
 )
 
 # The admission test runs the real step in a fake clone, so the clone has to carry
@@ -7361,6 +7423,334 @@ def _reconcile_handoff_admission_origin_final(dst: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # The channel store seam (fork PRs #206 and #208)
 # ---------------------------------------------------------------------------
+_RELEASE_ARTIFACTS_UPSTREAM_HELPERS = r'''
+_DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+_DOWNLOAD_READ_TIMEOUT = 60.0
+_DOWNLOAD_MAX_ATTEMPTS = 4
+_DIGEST_MISMATCH_MAX_ATTEMPTS = 2
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
+
+
+class _RetryableTransferError(Exception):
+    def __init__(self, reason: str, *, final_error: Exception | None = None) -> None:
+        super().__init__(reason)
+        self.final_error = final_error
+
+
+class _CompleteMismatchError(ValueError):
+    pass
+
+
+def _parse_content_length(headers) -> int | None:
+    if headers is None:
+        return None
+    raw = headers.get("Content-Length")
+    if raw is None and isinstance(headers, dict):
+        for key, value in headers.items():
+            if key.lower() == "content-length":
+                raw = value
+                break
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not re.fullmatch(r"[0-9]+", text):
+        return None
+    return int(text)
+
+
+def _is_chunked_response(response) -> bool:
+    return bool(getattr(response, "chunked", False))
+
+
+def _is_https_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+
+
+def _is_tls_verification_error(exc: BaseException) -> bool:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    return isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLCertVerificationError)
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, label: str) -> None:
+        super().__init__()
+        self._label = label
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_https_url(newurl):
+            fp.close()
+            raise ValueError(f"{self._label} redirected outside HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_public_response(request_or_url, *, timeout: float, label: str):
+    initial_url = request_or_url if isinstance(request_or_url, str) else request_or_url.full_url
+    if not _is_https_url(initial_url):
+        raise ValueError(f"{label} redirected outside HTTPS")
+    opener = urllib.request.build_opener(
+        _HttpsOnlyRedirectHandler(label),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
+    try:
+        response = opener.open(request_or_url, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        err_url = exc.geturl()
+        if isinstance(err_url, str) and err_url and not _is_https_url(err_url):
+            exc.close()
+            raise ValueError(f"{label} redirected outside HTTPS") from None
+        if exc.code not in _RETRYABLE_HTTP_STATUSES:
+            raise
+        exc.close()
+        raise _RetryableTransferError(f"HTTP {exc.code}") from exc
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        if _is_tls_verification_error(exc):
+            raise
+        raise _RetryableTransferError(f"{type(exc).__name__}: {exc}") from exc
+    if not _is_https_url(response.geturl()):
+        response.close()
+        raise ValueError(f"{label} redirected outside HTTPS")
+    return response
+
+
+def _read_public_response(response, size: int = -1, *, bytes_read: int = 0) -> bytes:
+    try:
+        return response.read() if size < 0 else response.read(size)
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        if isinstance(exc, urllib.error.HTTPError) or _is_tls_verification_error(exc):
+            raise
+        where = f" after {bytes_read} bytes" if bytes_read else ""
+        raise _RetryableTransferError(f"{type(exc).__name__}{where}: {exc}") from exc
+
+
+def _retry_public_read(
+    label: str,
+    action: Callable[[], None],
+    *,
+    attempts: int = _DOWNLOAD_MAX_ATTEMPTS,
+    complete_mismatch_attempts: int = _DIGEST_MISMATCH_MAX_ATTEMPTS,
+) -> None:
+    from scripts.releases.progress import log
+
+    complete_mismatches = 0
+    for attempt in range(1, attempts + 1):
+        try:
+            action()
+            return
+        except _CompleteMismatchError as exc:
+            complete_mismatches += 1
+            if complete_mismatches >= complete_mismatch_attempts or attempt == attempts:
+                raise ValueError(str(exc)) from None
+            reason = str(exc)
+        except _RetryableTransferError as exc:
+            if attempt == attempts:
+                raise (exc.final_error or exc.__cause__ or exc) from None
+            reason = str(exc)
+        delay = float(2 ** (attempt - 1))
+        log(f"  ! attempt {attempt}/{attempts} failed for {label}: {reason}; retrying in {delay:.0f}s")
+        time.sleep(delay)
+
+
+def _format_mismatch_detail(
+    relative: Path,
+    *,
+    bytes_read: int,
+    expected_size: int | None,
+    content_length: int | None,
+    actual_sha: str,
+    expected_sha: str,
+) -> str:
+    size_desc = f"{bytes_read}/{expected_size} bytes" if expected_size is not None else f"{bytes_read} bytes"
+    if content_length is not None and bytes_read < content_length:
+        size_desc = f"truncated: got {size_desc}, Content-Length {content_length}"
+    else:
+        size_desc = f"got {size_desc}"
+    return f"Artifact digest mismatch: {relative} ({size_desc}, sha256 {actual_sha}, expected {expected_sha})"
+
+
+def _stream_response_to_file(
+    response,
+    output,
+    relative: Path,
+    *,
+    expected_size: int | None,
+) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    bytes_read = 0
+    while chunk := _read_public_response(response, _DOWNLOAD_CHUNK_SIZE, bytes_read=bytes_read):
+        bytes_read += len(chunk)
+        if expected_size is not None and bytes_read > expected_size:
+            raise _CompleteMismatchError(
+                f"Artifact digest mismatch: {relative} "
+                f"(exceeded expected {expected_size} bytes after reading {bytes_read} bytes)"
+            )
+        digest.update(chunk)
+        output.write(chunk)
+    return bytes_read, digest.hexdigest()
+
+
+def _existing_regular_file_mode(target: Path) -> int | None:
+    if os.name != "posix" or not hasattr(os, "fchmod"):
+        return None
+    try:
+        st = target.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return st.st_mode & 0o777
+
+
+def _download_verified_artifact_once(
+    url: str,
+    target: Path,
+    relative: Path,
+    *,
+    expected_sha256: str,
+    expected_size: int | None,
+    timeout: float,
+) -> None:
+    with _open_public_response(url, timeout=timeout, label="Artifact") as response:
+        content_length = _parse_content_length(response.headers)
+        chunked = _is_chunked_response(response)
+        if expected_size is not None and content_length is not None and content_length > expected_size:
+            raise _CompleteMismatchError(
+                f"Artifact digest mismatch: {relative} "
+                f"(Content-Length {content_length} exceeds expected {expected_size} bytes)"
+            )
+        # Stage inside a private 0700 sibling directory so open("wb") inherits the parent's
+        # creation policy (umask + default ACLs) without exposing unverified bytes.
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.") as stage_dir:
+            staged = Path(stage_dir) / target.name
+            with staged.open("wb") as output:
+                bytes_read, actual_sha = _stream_response_to_file(
+                    response, output, relative, expected_size=expected_size,
+                )
+                truncated_vs_header = content_length is not None and bytes_read < content_length
+                size_mismatch = expected_size is not None and bytes_read != expected_size
+                verified = not (truncated_vs_header or size_mismatch or actual_sha != expected_sha256)
+                if verified:
+                    existing_mode = _existing_regular_file_mode(target)
+                    if existing_mode is not None and hasattr(os, "fchmod"):
+                        os.fchmod(output.fileno(), existing_mode)
+            if verified:
+                staged.replace(target)
+                return
+            detail = _format_mismatch_detail(
+                relative,
+                bytes_read=bytes_read,
+                expected_size=expected_size,
+                content_length=content_length,
+                actual_sha=actual_sha,
+                expected_sha=expected_sha256,
+            )
+            # Premature EOF (below Content-Length, or wrong size on a close-delimited stream)
+            # indicates a dropped stream; a complete body mismatch retries once then fails fast.
+            if truncated_vs_header or (size_mismatch and content_length is None and not chunked):
+                expected_total = expected_size if expected_size is not None else content_length
+                raise _RetryableTransferError(
+                    f"truncated read ({bytes_read}/{expected_total} bytes)",
+                    final_error=ValueError(detail),
+                )
+            raise _CompleteMismatchError(detail)
+
+
+def _download_verified_artifact(
+    url: str,
+    target: Path,
+    relative: Path,
+    *,
+    expected_sha256: str,
+    expected_size: int | None,
+    attempts: int = _DOWNLOAD_MAX_ATTEMPTS,
+    timeout: float = _DOWNLOAD_READ_TIMEOUT,
+) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _retry_public_read(
+        str(relative),
+        lambda: _download_verified_artifact_once(
+            url, target, relative, expected_sha256=expected_sha256, expected_size=expected_size, timeout=timeout,
+        ),
+        attempts=attempts,
+    )
+
+
+def _verify_public_head_size(public_base: str, key: str, expected_size: int) -> None:
+    url = f"{public_base.rstrip('/')}/{key}"
+
+    def check() -> None:
+        request = urllib.request.Request(url, method="HEAD")
+        with _open_public_response(request, timeout=_DOWNLOAD_READ_TIMEOUT, label="Channel read-back") as response:
+            if response.headers.get("Content-Length") != str(expected_size):
+                raise ValueError(f"Channel read-back differs: {key}")
+
+    _retry_public_read(f"HEAD {key}", check)
+
+
+def _verify_public_bytes(public_base: str, key: str, expected_bytes: bytes) -> None:
+    url = f"{public_base.rstrip('/')}/{key}"
+
+    def check() -> None:
+        with _open_public_response(url, timeout=_DOWNLOAD_READ_TIMEOUT, label="Channel read-back") as response:
+            content_length = _parse_content_length(response.headers)
+            chunked = _is_chunked_response(response)
+            body = _read_public_response(response)
+        if content_length is not None and len(body) < content_length:
+            raise _RetryableTransferError(
+                f"truncated read ({len(body)}/{content_length} bytes)",
+                final_error=http.client.IncompleteRead(body, content_length - len(body)),
+            )
+        if content_length is None and not chunked and len(body) < len(expected_bytes):
+            raise _RetryableTransferError(
+                f"truncated read ({len(body)}/{len(expected_bytes)} bytes)",
+                final_error=ValueError(f"Channel read-back differs: {key}"),
+            )
+        if body != expected_bytes:
+            raise ValueError(f"Channel read-back differs: {key}")
+
+    _retry_public_read(f"GET {key}", check)
+
+
+def _pointer_publisher(tag: str, public_base: str):
+    """Write one mutable channel pointer and read it back through the public origin."""
+    from scripts.releases.r2 import put
+
+    def publish_pointer(key: str, file: Path, *, upload: bool = True) -> None:
+        if upload:
+            put(tag=tag, key=key, file=file, key_is_full=True)
+        expected_digest = sha256_file(file)
+        expected_size = file.stat().st_size
+        url = f"{public_base.rstrip('/')}/{key}"
+
+        def check() -> None:
+            digest = hashlib.sha256()
+            bytes_read = 0
+            with _open_public_response(url, timeout=_DOWNLOAD_READ_TIMEOUT, label="Channel read-back") as response:
+                content_length = _parse_content_length(response.headers)
+                chunked = _is_chunked_response(response)
+                while chunk := _read_public_response(response, _DOWNLOAD_CHUNK_SIZE, bytes_read=bytes_read):
+                    digest.update(chunk)
+                    bytes_read += len(chunk)
+            if content_length is not None and bytes_read < content_length:
+                raise _RetryableTransferError(
+                    f"truncated read ({bytes_read}/{content_length} bytes)",
+                    final_error=http.client.IncompleteRead(b"", content_length - bytes_read),
+                )
+            if content_length is None and not chunked and bytes_read < expected_size:
+                raise _RetryableTransferError(
+                    f"truncated read ({bytes_read}/{expected_size} bytes)",
+                    final_error=ValueError(f"Channel read-back differs: {key}"),
+                )
+            if digest.hexdigest() != expected_digest:
+                raise ValueError(f"Channel read-back differs: {key}")
+
+        _retry_public_read(f"GET {key}", check)
+
+    return publish_pointer
+'''
+
+
 _R2_FORK_HELPERS = 'class OutsideArchive(ValueError):\n    """A URL that does not live in the archive it claims to, so it binds nothing."""\n\n\ndef public_artifact_path(base: str, archive: str, url: str) -> str:\n    """The artifact path one download URL names inside one staged archive.\n\n    A candidate manifest binds every package to bytes by URL, so that binding is only\n    a provenance claim while the archive it names can be re-derived from it -- and\n    re-derived by the store that staged the bytes, because a bucket serves the key\n    path itself while a release serves an encoded asset name. A URL from another\n    archive, another origin or another encoding layer is refused here, before anything\n    is downloaded from it.\n    """\n    from urllib.parse import unquote\n\n    leaf = "placeholder"\n    head = public_artifact_url(base, staging_key_for(archive, leaf))[:-len(leaf)]\n    if not url.startswith(head) or url == head:\n        raise OutsideArchive("Artifact URL is outside its immutable tag archive")\n    return _peeled_artifact_path(unquote(url[len(head):]))\n\n\ndef _peeled_artifact_path(value: str) -> str:\n    """One encoding layer peeled off a staged key\'s tail, then validated as a path.\n\n    Kept separate from `relative_artifact_path` so a URL that arrives with the wrong\n    number of encoding layers stays the distinct diagnosis release validators have\n    always reported, rather than a generic path rejection.\n    """\n    try:\n        return relative_artifact_path(value)\n    except ValueError:\n        raise ValueError("Invalid artifact path encoding") from None\n'
 
 _R2_FORK_DELTA_EDITS = (
@@ -7450,6 +7840,587 @@ _VALIDATE_INSTALLED_LD_NEW = '''\
         )),
 '''
 _VALIDATE_INSTALLED_LD_MARKER = 'str(root / "tools/python" / prefix.relative_to("/") / "lib")'
+
+
+def _reconcile_workflow_with_duplicates(dst: str) -> list[str]:
+    """Drop identical duplicate keys inside workflow ``with:`` blocks.
+
+    The replay can union the fork's static input passing with upstream's
+    lane-driven line for the same reusable-call input (both additions are
+    clean in a three-way merge), leaving one key twice in a ``with:``
+    mapping -- tolerated by lenient YAML readers but a duplicate-key
+    error under the strict reader the release tests use.  Identical
+    values dedupe to the first occurrence; differing values fail closed
+    for re-derivation instead of silently picking one.
+    """
+    workflows = os.path.join(dst, ".github", "workflows")
+    if not os.path.isdir(workflows):
+        return []
+    fixed: list[str] = []
+    for name in sorted(os.listdir(workflows)):
+        if not name.endswith((".yml", ".yaml")):
+            continue
+        rel = f".github/workflows/{name}"
+        path = os.path.join(dst, rel)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.read().splitlines(keepends=True)
+        except OSError:
+            continue
+        out: list[str] = []
+        changed = False
+        index = 0
+        while index < len(lines):
+            with_match = re.match(r"^(\s*)with:\s*(?:#.*)?$", lines[index].rstrip("\n"))
+            if with_match is None:
+                out.append(lines[index])
+                index += 1
+                continue
+            indent = len(with_match.group(1))
+            out.append(lines[index])
+            index += 1
+            seen: dict[str, list[str]] = {}
+            while index < len(lines):
+                entry = re.match(r"^(\s*)([A-Za-z0-9_-]+):", lines[index].rstrip("\n"))
+                if entry is None or len(entry.group(1)) != indent + 2:
+                    break
+                key = entry.group(2)
+                block = [lines[index]]
+                index += 1
+                while index < len(lines):
+                    nxt = lines[index]
+                    if nxt.strip() and len(nxt) - len(nxt.lstrip(" ")) <= indent + 2:
+                        break
+                    block.append(nxt)
+                    index += 1
+                trailing: list[str] = []
+                while block and not block[-1].strip():
+                    trailing.append(block.pop())
+                trailing.reverse()
+                if key in seen:
+                    if seen[key] != block:
+                        raise ValueError(
+                            f"{rel}: duplicate with: key {key!r} carries differing "
+                            "values after the replay; re-derive the block instead "
+                            "of guessing which input passing wins.")
+                    changed = True
+                    out.extend(trailing)
+                    continue
+                seen[key] = block
+                out.extend(block)
+                out.extend(trailing)
+        if not changed:
+            continue
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("".join(out))
+        fixed.append(rel)
+    return fixed
+
+
+_MANUAL_ONLY_E2E_TRIGGER_BLOCKS = {
+    ".github/workflows/canary-e2e.yml": (
+        "  workflow_run:\n"
+        "    workflows: ['Canary Release']\n"
+        "    types: [completed]\n"
+    ),
+    ".github/workflows/install-e2e-red.yml": (
+        "  workflow_run:\n"
+        "    workflows: ['Canary E2E']\n"
+        "    types: [completed]\n"
+    ),
+}
+
+
+def _reconcile_e2e_manual_only_triggers(dst: str) -> list[str]:
+    """Drop the ``workflow_run`` triggers from the manual-only e2e workflows.
+
+    Upstream made Canary E2E and the install-e2e red tracker manual-only:
+    Stable Release runs the suites itself and tracks red inside the same
+    run, and a ``workflow_run`` chained off a token-dispatched Canary
+    Release never fires anyway.  The fork's copies still carry the
+    chained triggers, which would run the whole set twice.  Fail closed
+    when a block has another shape.
+    """
+    fixed: list[str] = []
+    for rel, block in _MANUAL_ONLY_E2E_TRIGGER_BLOCKS.items():
+        path = os.path.join(dst, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        if block not in text:
+            if "workflow_run:" in text:
+                raise ValueError(
+                    f"{rel} carries a workflow_run trigger in a shape this rule "
+                    "does not re-derive; re-derive the strip against upstream's "
+                    "current workflow instead of guessing.")
+            continue
+        if text.count(block) != 1 or "workflow_dispatch:" not in text:
+            raise ValueError(
+                f"{rel} carries a workflow_run trigger in a shape this rule "
+                "does not re-derive; re-derive the strip against upstream's "
+                "current workflow instead of guessing.")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text.replace(block, "", 1))
+        fixed.append(rel)
+    return fixed
+
+
+def _reconcile_kanban_worker_argv_sorted_expectation(dst: str) -> list[str]:
+    """Fix the ``sorted()`` expectation in the kanban worker argv test.
+
+    The test asserts a workspace holds exactly its two decoy modules by
+    comparing ``sorted(...)`` against a bootstrap-first literal, which can
+    never equal its own sorted output.  Accept the sorted literal,
+    rewrite the unsorted one, and fail closed on any other shape.
+    """
+    rel = "tests/nastech_cli/test_kanban_worker_argv.py"
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    good = '== ["inspect.py", "nastech_bootstrap.py"]'
+    bad = '== ["nastech_bootstrap.py", "inspect.py"]'
+    if good in text and bad not in text:
+        return []
+    if text.count(bad) == 1 and good not in text:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text.replace(bad, good, 1))
+        return [rel]
+    raise ValueError(
+        f"{rel} carries neither the sorted decoy expectation nor its "
+        "unsorted predecessor; re-derive the anchor from upstream's "
+        "current test instead of weakening the assertion.")
+
+
+def _reconcile_codeql_trusted_pins(
+    dst: str, upstream_src: str, rules: BrandingRules,
+) -> list[str]:
+    """Re-pin trusted-function hashes for branding-only body changes.
+
+    The pin file hashes upstream function bodies; branding renames tokens
+    inside those bodies (env vars, module names), changing the hash
+    without changing semantics.  An entry is re-pinned only when the
+    upstream body still hashes to the pin AND the candidate body is
+    exactly that body branded -- any other divergence keeps the sync
+    fail-closed for a human CodeQL review instead of blessing it.
+    """
+    pin_rel = ".github/codeql/trusted-functions.json"
+    pin_path = os.path.join(dst, pin_rel)
+    checker_path = os.path.join(
+        dst, "scripts", "ci", "check_codeql_trusted_functions.py")
+    if not upstream_src or not os.path.isfile(pin_path) \
+            or not os.path.isfile(checker_path):
+        return []
+    spec = importlib.util.spec_from_file_location(
+        "_candidate_codeql_checker", checker_path)
+    if spec is None or spec.loader is None:
+        return []
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    try:
+        with open(pin_path, encoding="utf-8") as fh:
+            pin_text = fh.read()
+        pins = json.loads(pin_text)
+    except (OSError, ValueError):
+        return []
+
+    def _upstream_rel(branded: str) -> str:
+        for new, old in (("nastech_cli/", "hermes_cli/"),
+                         ("nastech_agent/", "hermes_agent/")):
+            if branded.startswith(new):
+                return old + branded[len(new):]
+        if branded == "nastech_constants.py":
+            return "hermes_constants.py"
+        return branded
+
+    changed = False
+    for entry in pins.get("trusted", []):
+        name, file_rel, pin_hash = entry.get("name"), entry.get("file"), entry.get("sha256")
+        if not name or not file_rel or not pin_hash:
+            continue
+        cand_path = os.path.join(dst, file_rel)
+        if not os.path.isfile(cand_path):
+            raise ValueError(
+                f"{pin_rel} pins {file_rel}::{name}, which the candidate "
+                "no longer carries; re-derive the pin set instead of "
+                "dropping the trusted function.")
+        with open(cand_path, encoding="utf-8") as fh:
+            cand_text = fh.read()
+        cand_hash = checker.code_hash(cand_text, name)
+        if cand_hash is None:
+            raise ValueError(
+                f"{pin_rel} pins {file_rel}::{name}, which the candidate "
+                "no longer defines; re-derive the pin set instead of "
+                "dropping the trusted function.")
+        if cand_hash == pin_hash:
+            continue
+        upstream_path = os.path.join(upstream_src, _upstream_rel(file_rel))
+        if not os.path.isfile(upstream_path):
+            raise ValueError(
+                f"{pin_rel} pins {file_rel}::{name} but upstream carries "
+                "no source file to verify the branded body against; "
+                "re-derive the pin set instead of guessing.")
+        with open(upstream_path, encoding="utf-8") as fh:
+            upstream_text = fh.read()
+        upstream_name = None
+        for candidate_name in {name, name.replace("nastech", "hermes")}:
+            if checker.code_hash(upstream_text, candidate_name) is not None:
+                upstream_name = candidate_name
+                break
+        if upstream_name is None \
+                or checker.code_hash(upstream_text, upstream_name) != pin_hash:
+            raise ValueError(
+                f"{pin_rel} pins {file_rel}::{name} at a hash upstream's "
+                "current body no longer produces; that trusted function "
+                "changed upstream and needs a human CodeQL review, not a "
+                "branding re-pin.")
+        if checker.code_hash(rules.transform_text(upstream_text), name) != cand_hash:
+            raise ValueError(
+                f"{file_rel}::{name} is not the branded form of upstream's "
+                "trusted body; re-pinning it would bless a divergence "
+                "nobody reviewed.")
+        pin_text = pin_text.replace(pin_hash, cand_hash, 1)
+        changed = True
+    if not changed:
+        return []
+    with open(pin_path, "w", encoding="utf-8") as fh:
+        fh.write(pin_text)
+    return [pin_rel]
+
+
+def _reconcile_commit_claim_trust_boundary(dst: str) -> list[str]:
+    """Keep commit-claim jobs single-upload and receipt jobs cache-read-only.
+
+    Upstream's commit-claim trust boundary lets a builder upload exactly
+    its commit artifact (nothing else leaves the job), and its
+    stage-receipt jobs run ``cache-mode: read`` so no builder-side cache
+    write can poison the controller weeks later.  The fork's workflow
+    carries an artifact-sizes telemetry upload in the anchored build
+    steps commit jobs reuse, and its receipt jobs predate the cache-mode
+    pin.  Drop the telemetry step wherever it sits and pin the receipt
+    jobs; fail closed on any other cache-mode value.
+    """
+    rel = ".github/workflows/desktop-bundled-release.yml"
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().splitlines(keepends=True)
+    out: list[str] = []
+    changed = False
+    index = 0
+    while index < len(lines):
+        header = re.match(r"^(\s*)- name: Upload artifact sizes\s*$", lines[index].rstrip("\n"))
+        if header is None:
+            out.append(lines[index])
+            index += 1
+            continue
+        indent = len(header.group(1))
+        index += 1
+        while index < len(lines):
+            nxt = lines[index]
+            if nxt.strip() and len(nxt) - len(nxt.lstrip(" ")) <= indent:
+                break
+            index += 1
+        changed = True
+    lines = out
+    lines = _pin_stage_receipt_cache_mode(lines, rel)
+    result_text = "".join(lines)
+    with open(path, encoding="utf-8") as fh:
+        if fh.read() == result_text:
+            return []
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(result_text)
+    return [rel] if changed or result_text else []
+
+
+def _pin_stage_receipt_cache_mode(lines: list[str], rel: str) -> list[str]:
+    """Insert ``cache-mode: read`` into each stage-receipt job lacking it."""
+    out: list[str] = []
+    index = 0
+    while index < len(lines):
+        header = re.match(r"^  (stage-receipt-[a-z0-9-]+):\s*$", lines[index].rstrip("\n"))
+        if header is None:
+            out.append(lines[index])
+            index += 1
+            continue
+        job = header.group(1)
+        start = index
+        index += 1
+        while index < len(lines) and not re.match(r"^  [A-Za-z0-9_-]+:\s*$", lines[index].rstrip("\n")):
+            index += 1
+        block = lines[start:index]
+        if any(re.match(r"^    cache-mode:\s*read\s*$", line.rstrip("\n")) for line in block):
+            out.extend(block)
+            continue
+        if any(re.match(r"^    cache-mode:", line) for line in block):
+            raise ValueError(
+                f"{rel} job {job} carries a cache-mode other than read; "
+                "re-derive the pin instead of overwriting it.")
+        env_at = next((i for i, line in enumerate(block)
+                       if re.match(r"^    environment:", line)), None)
+        if env_at is None:
+            raise ValueError(
+                f"{rel} job {job} has no environment line to anchor the "
+                "cache-mode pin; re-derive the pin against its current shape.")
+        block.insert(env_at + 1, "    cache-mode: read\n")
+        out.extend(block)
+    return out
+
+
+def _reconcile_native_chromium_deferral(dst: str) -> list[str]:
+    """Defer chromium to first use on every target, as upstream bundles do.
+
+    The fork's native bundler left chromium out only on macOS (where the
+    Squirrel updater cannot fetch the 1 GiB zip); upstream defers it on
+    every target because the browser tool installs it on first use.  The
+    bundle-size contract the candidate tests assert is upstream's.
+    """
+    rel = "scripts/bundles/native.py"
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    new = "    left_out = _FIRST_USE_ON_MACOS\n"
+    if new in text:
+        return []
+    old = '    left_out = _FIRST_USE_ON_MACOS if target.startswith("darwin-") else frozenset()\n'
+    if text.count(old) != 1:
+        raise ValueError(
+            f"{rel} carries neither the all-targets nor the macOS-only "
+            "chromium deferral; re-derive the anchor against upstream's "
+            "current _bundle_package_names instead of guessing.")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text.replace(old, new, 1))
+    return [rel]
+
+
+def _reconcile_release_artifacts_download_helpers(dst: str) -> list[str]:
+    """Port upstream's urllib download/verify helpers into the fork file.
+
+    The candidate carries the fork's trimmed ``release_artifacts.py``
+    (its lint-fix whole file): its materialize downloads through the
+    selected store, which for the R2 store is r2's http.client plane.
+    Upstream's download tests stub urllib and exercise
+    ``_download_verified_artifact``, ``_verify_public_head_size`` /
+    ``_verify_public_bytes`` and ``_pointer_publisher``, none of which
+    the fork file defines.  Append the branded upstream block verbatim
+    and route the R2 branch through it; the GitHub store branch keeps
+    the fork's store-seam download.  Fail closed when the fork loop
+    shape has moved.
+    """
+    rel = "scripts/bundles/release_artifacts.py"
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    changed = False
+    if "_download_verified_artifact" not in text:
+        anchor = "def materialize("
+        if text.count(anchor) != 1:
+            raise ValueError(
+                f"{rel} carries no single materialize definition to anchor "
+                "the upstream download helpers on; re-derive the port "
+                "against its current loop instead of guessing.")
+        text = text.replace(
+            anchor, _RELEASE_ARTIFACTS_UPSTREAM_HELPERS + "\n\n" + anchor, 1)
+        changed = True
+    old_call = (
+        "        chosen.download_public_object(public_base, key, root / relative,\n"
+        "                                      expected_size=item[\"size\"], expected_sha256=item[\"sha256\"])\n"
+    )
+    new_call = (
+        "        if chosen is gh_transport:\n"
+        "            chosen.download_public_object(public_base, key, root / relative,\n"
+        "                                          expected_size=item[\"size\"], expected_sha256=item[\"sha256\"])\n"
+        "        else:\n"
+        "            _download_verified_artifact(\n"
+        "                item[\"url\"], root / relative, relative,\n"
+        "                expected_sha256=item[\"sha256\"], expected_size=item.get(\"size\"))\n"
+    )
+    if old_call in text:
+        text = text.replace(old_call, new_call, 1)
+        old_import = "    from scripts.releases.handoff import store\n"
+        if old_import in text and "from scripts.releases import gh_transport" not in text:
+            text = text.replace(
+                old_import,
+                "    from scripts.releases import gh_transport\n" + old_import, 1)
+        changed = True
+    elif "chosen is gh_transport" not in text:
+        raise ValueError(
+            f"{rel} materialize download call has moved; re-derive the "
+            "store branch against its current loop instead of guessing.")
+    _old_publish = 'def publish(manifest: dict, root: Path, public_base: str) -> None:\n    """Verify versioned uploads and stage APT content-addressed files, not indexes."""\n    from scripts.releases.r2 import put\n\n    materialize(manifest, root, public_base=public_base)\n    windows = [row for row in manifest["packages"] if row["platform"] == "windows"]\n    if windows:\n        paths = {item["url"]: item["path"] for item in manifest["files"]}\n        (universal,) = {paths[row["artifact"]["url"]] for row in windows}\n        validate_windows_bundle(root / universal, windows)\n    for file in (root / "apt").rglob("*"):\n        rel = file.relative_to(root / "apt").as_posix()\n        if file.is_file() and (rel.startswith("pool/") or "/by-hash/" in rel):\n            put(tag=manifest["tag"], key=f"releases/termux/stable/{rel}", file=file, key_is_full=True, immutable=True)\n'
+    _new_publish = 'def publish(manifest: dict, root: Path, public_base: str) -> None:\n    """Verify versioned uploads and stage APT content-addressed files, not indexes."""\n    from scripts.releases.r2 import put\n\n    channel = release_channel(manifest["tag"])\n    materialize(manifest, root, public_base=public_base)\n    windows = [row for row in manifest["packages"] if row["platform"] == "windows"]\n    if windows:\n        paths = {item["url"]: item["path"] for item in manifest["files"]}\n        (universal,) = {paths[row["artifact"]["url"]] for row in windows}\n        validate_windows_bundle(root / universal, windows)\n        _, per_arch = select_windows_bundles(item["path"] for item in manifest["files"])\n        for row in windows:\n            if row["arch"] in per_arch:\n                validate_windows_arch_bundle(root / per_arch[row["arch"]], row)\n    for file in (root / "apt").rglob("*"):\n        rel = file.relative_to(root / "apt").as_posix()\n        if file.is_file() and (rel.startswith("pool/") or "/by-hash/" in rel):\n            put(tag=manifest["tag"], key=f"releases/termux/{channel}/{rel}", file=file, key_is_full=True, immutable=True)\n'
+    if _new_publish in text or "def publish(" not in text:
+        pass
+    elif text.count(_old_publish) == 1:
+        text = text.replace(_old_publish, _new_publish, 1)
+        changed = True
+    else:
+        raise ValueError(
+            f"{rel} publish() has moved; re-derive the upstream publish "
+            "adoption against its current body instead of guessing.")
+    _old_assemble = 'def assemble(root: Path, tag: str, commit: str, public_base: str, out: Path,\n             *, smoke_results: dict, release_epoch: int, archive: str,\n             lanes: Iterable[str]) -> dict:\n    """Bind the native metadata to files already staged by their build jobs.\n\n    `tag` stays the plain payload identity; `archive` is the attempt ref the\n    manifest and every artifact URL are keyed under. `lanes` are the claim\'s:\n    a handoff group a lane did not build must have no target in the manifest.\n    The Windows groups build together, so the universal bundle (`windows`) and\n    the Store bundle (`windows-store`) are each present exactly when their lane is."""\n    from scripts.releases.handoff import receipt_name, store, validate_receipt\n    from scripts.releases.r2 import staging_key_for\n\n    lanes = frozenset(lanes)\n    # The archive belongs to one store: it writes the manifest there, names every\n    # file URL the way that store serves it, and `materialize` reads them back there.\n    chosen = store(public_base)\n    expected = lane_set.handoffs(lanes, ALL_HANDOFFS)\n    if not expected:\n        raise ValueError("Invalid candidate handoff set: the lanes built no package")\n    absent = frozenset(lane_set.TARGET_LANE) - lane_set.targets(lanes)\n    smoke_results = accepted_smoke_results(smoke_results, absent=absent)\n    by_name = {}\n    for name in expected:\n        file = root / receipt_name(name)\n        if not file.is_file():\n            raise ValueError(f"Missing candidate handoff: {name}")\n        receipt = json.loads(file.read_text(encoding="utf-8-sig"))\n        # Handoffs are staged under the archive ref; their bound tag is the\n        # archive, not the plain payload tag.\n        for row in validate_receipt(receipt, archive, commit, name):\n            prior = by_name.get(row["path"])\n            if prior is not None and prior != row:\n                raise ValueError("Candidate handoffs disagree on file receipts")\n            by_name[row["path"]] = row\n    # Package bytes stay bound by their receipt digests; publish() downloads and\n    # checks them, and the universal bundle\'s identity, before anything goes live.\n    rows = []\n    for name, receipt in sorted(by_name.items()):\n        if name.startswith("metadata-"):\n            file = root / name\n            if not file.is_file() or sha256_file(file) != receipt["sha256"]:\n                raise ValueError(f"Candidate local digest mismatch: {name}")\n            rows.append(json.loads(file.read_text(encoding="utf-8-sig")))\n    universal_name = None\n    if "windows" in lanes:\n        universal_name = single(name for name in by_name if name.endswith(".msixbundle") and not name.startswith("Store-"))\n    elif any(name.endswith(".msixbundle") and not name.startswith("Store-") for name in by_name):\n        raise ValueError("Candidate carries a signed Windows bundle the claim did not build")\n    stores = [name for name in by_name if name.endswith(".msixbundle") and name.startswith("Store-")]\n    if len(stores) != ("windows-store" in lanes):\n        raise ValueError("Candidate Store bundle differs from the claim\'s windows-store lane")\n    files = [{**row, "url": chosen.public_artifact_url(public_base, staging_key_for(archive, name))}\n             for name, row in sorted(by_name.items()) if not name.startswith("metadata-")]\n    by_name = {item["path"]: item for item in files}\n    packages = []\n    for row in rows:\n        # record() verified each package\'s own stamp; a row is metadata and carries no baseVersion.\n        if row.get("commit") != commit or row.get("tag") != tag:\n            raise ValueError("Built package provenance does not match the release")\n        filename = universal_name if row["platform"] == "windows" else row["filename"]\n        item = by_name[filename]\n        packages.append({k: v for k, v in {**row, "artifact": {"url": item["url"], "sha256": item["sha256"]}}.items() if k != "filename"})\n    result = {"schema": 2, "tag": tag, "commit": commit, "releaseEpoch": release_epoch,\n              "archive": archive,\n              "packages": packages, "files": files, "smoke_results": smoke_results}\n    validate_candidates(result, tag, commit, public_base, release_epoch, archive=archive)\n    present = {f"{row[\'platform\']}/{row[\'arch\']}" for row in packages}\n    if present != set(lane_set.TARGET_LANE) - absent:\n        raise ValueError("Candidate package rows differ from the built handoffs")\n    out.write_text(json.dumps(result, indent=2) + "\\n", encoding="utf-8")\n    chosen.put(tag=archive, key="release-candidates.json", file=out, immutable=True)\n    return result\n'
+    _new_assemble = 'def _is_candidate_metadata(name: str) -> bool:\n    """Handoff rows the candidate job downloads and reads; every other row is a published file."""\n    return name.startswith("metadata-") or name == AUTOUPDATE_VERDICT\n\n\ndef assemble(root: Path, tag: str, commit: str, public_base: str, out: Path,\n             *, smoke_results: dict, release_epoch: int, archive: str,\n             lanes: Iterable[str]) -> dict:\n    """Bind the native metadata to files already staged by their build jobs.\n\n    `tag` stays the plain payload identity; `archive` is the attempt ref the\n    manifest and every artifact URL are keyed under. `lanes` are the claim\'s:\n    a handoff group a lane did not build must have no target in the manifest.\n    The Windows groups build together, so the universal bundle (`windows`) and\n    the Store bundle (`windows-store`) are each present exactly when their lane is."""\n    from scripts.releases.handoff import receipt_name, store, validate_receipt\n    from scripts.releases.r2 import staging_key_for\n\n    lanes = frozenset(lanes)\n    chosen = store(public_base)\n    expected = lane_set.handoffs(lanes, ALL_HANDOFFS)\n    if not expected:\n        raise ValueError("Invalid candidate handoff set: the lanes built no package")\n    absent = frozenset(lane_set.TARGET_LANE) - lane_set.targets(lanes)\n    smoke_results = accepted_smoke_results(smoke_results, absent=absent)\n    by_name = {}\n    for name in expected:\n        file = root / receipt_name(name)\n        if not file.is_file():\n            raise ValueError(f"Missing candidate handoff: {name}")\n        receipt = json.loads(file.read_text(encoding="utf-8-sig"))\n        # Handoffs are staged under the archive ref; their bound tag is the\n        # archive, not the plain payload tag.\n        for row in validate_receipt(receipt, archive, commit, name):\n            prior = by_name.get(row["path"])\n            if prior is not None and prior != row:\n                raise ValueError("Candidate handoffs disagree on file receipts")\n            by_name[row["path"]] = row\n    # Package bytes stay bound by their receipt digests; publish() downloads and\n    # checks them, and the universal bundle\'s identity, before anything goes live.\n    rows = []\n    autoupdate_verdict = None\n    for name, receipt in sorted(by_name.items()):\n        if _is_candidate_metadata(name):\n            file = root / name\n            if not file.is_file() or sha256_file(file) != receipt["sha256"]:\n                raise ValueError(f"Candidate local digest mismatch: {name}")\n            parsed = json.loads(file.read_text(encoding="utf-8-sig"))\n            if name == AUTOUPDATE_VERDICT:\n                autoupdate_verdict = parsed\n            else:\n                rows.append(parsed)\n    universal_name = None\n    per_arch_bundles: dict[str, str] = {}\n    if "windows" in lanes:\n        universal_name, per_arch_bundles = select_windows_bundles(by_name)\n    elif any(name.endswith(".msixbundle") and not name.startswith("Store-") for name in by_name):\n        raise ValueError("Candidate carries a signed Windows bundle the claim did not build")\n    stores = [name for name in by_name if name.endswith(".msixbundle") and name.startswith("Store-")]\n    if len(stores) != ("windows-store" in lanes):\n        raise ValueError("Candidate Store bundle differs from the claim\'s windows-store lane")\n    files = [{**row, "url": chosen.public_artifact_url(public_base, staging_key_for(archive, name))}\n             for name, row in sorted(by_name.items()) if not _is_candidate_metadata(name)]\n    by_name = {item["path"]: item for item in files}\n    packages = []\n    for row in rows:\n        # record() verified each package\'s own stamp; a row is metadata and carries no baseVersion.\n        if row.get("commit") != commit or row.get("tag") != tag:\n            raise ValueError("Built package provenance does not match the release")\n        filename = universal_name if row["platform"] == "windows" else row["filename"]\n        item = by_name[filename]\n        packages.append({k: v for k, v in {**row, "artifact": {"url": item["url"], "sha256": item["sha256"]}}.items() if k != "filename"})\n    result = {"schema": 2, "tag": tag, "commit": commit, "releaseEpoch": release_epoch,\n              "archive": archive,\n              "packages": packages, "files": files, "smoke_results": smoke_results}\n    win_rows = [row for row in packages if row["platform"] == "windows"]\n    # A commit claim publishes to no channel, so there is no feed to inspect its bundles against.\n    if per_arch_bundles and universal_name and len(win_rows) == 2 and not is_commit_claim(tag):\n        win_channel = release_channel(tag)\n        base = public_base.rstrip("/")\n        feed_uri = f"{base}/releases/win32/{win_channel}/{win_channel}.appinstaller"\n        bundle_uri = (\n            f"{base}/releases/win32/canary/{universal_name}"\n            if win_channel == "canary"\n            else f"{base}/releases/tag/{archive}/{universal_name}"\n        )\n        # The bundle job inspected the signed bytes; their receipt digests bind its facts to them.\n        if all(\n            autoupdate_attested(\n                autoupdate_verdict,\n                arch=row["arch"],\n                sha256=by_name[per_arch_bundles[row["arch"]]]["sha256"],\n                expected_feed_uri=feed_uri,\n                expected_bundle_uri=bundle_uri,\n                expected_identity=row["identity"],\n                expected_publisher=row["publisher"],\n                expected_version=row["version"],\n            )\n            for row in win_rows\n        ):\n            result["windowsAutoUpdate"] = {\n                "channel": win_channel,\n                "version": win_rows[0]["version"],\n                "digests": {\n                    arch: by_name[per_arch_bundles[arch]]["sha256"]\n                    for arch in ("x64", "arm64")\n                },\n            }\n    validate_candidates(result, tag, commit, public_base, release_epoch, archive=archive)\n    present = {f"{row[\'platform\']}/{row[\'arch\']}" for row in packages}\n    if present != set(lane_set.TARGET_LANE) - absent:\n        raise ValueError("Candidate package rows differ from the built handoffs")\n    out.write_text(json.dumps(result, indent=2) + "\\n", encoding="utf-8")\n    chosen.put(tag=archive, key="release-candidates.json", file=out, immutable=True)\n    return result\n'
+    assemble_applied = _old_assemble in text
+    if assemble_applied:
+        text = text.replace(_old_assemble, _new_assemble, 1)
+        changed = True
+    elif _new_assemble not in text and "def assemble(" in text:
+        raise ValueError(
+            f"{rel} assemble has moved; re-derive the upstream assemble "
+            "adoption against its current body instead of guessing.")
+    if assemble_applied:
+        # The upstream assemble body imports its verdict helpers and the
+        # commit-claim predicate the fork's header does not carry.
+        old_stable_import = (
+            "from scripts.releases.stable import read_admitted_candidate, "
+            "accepted_smoke_results, validate_candidates\n"
+        )
+        if old_stable_import in text:
+            text = text.replace(
+                old_stable_import,
+                "from scripts.releases.stable import read_admitted_candidate, "
+                "accepted_smoke_results, is_commit_claim, validate_candidates\n", 1)
+        msix_import = (
+            "from scripts.bundles.msix_autoupdate import (\n"
+            "    ARCHES as WINDOWS_ALIAS_ARCHES,\n"
+            "    VERDICT_NAME as AUTOUPDATE_VERDICT,\n"
+            "    attested as autoupdate_attested,\n"
+            "    has_verified_windows_autoupdate,\n"
+            ")\n"
+        )
+        if msix_import not in text:
+            lane_anchor = "from scripts.releases import lanes as lane_set\n"
+            if text.count(lane_anchor) != 1:
+                raise ValueError(
+                    f"{rel} has no single lanes import to anchor the "
+                    "msix_autoupdate import on; re-derive the assemble "
+                    "adoption against its current header instead of guessing.")
+            text = text.replace(lane_anchor, msix_import + lane_anchor, 1)
+    if "_download_verified_artifact" in text:
+        # The upstream block's own imports, which the fork file's header
+        # does not carry: ssl/http.client/urllib.error for the transport
+        # error taxonomy and dataclass for its error records.
+        for needed in ("import http.client\n", "import ssl\n",
+                       "import time\n",
+                       "import urllib.error\n",
+                       "from collections.abc import Callable\n",
+                       "from dataclasses import dataclass\n",
+                       "from urllib.parse import urlsplit\n"):
+            if needed == "from dataclasses import dataclass\n" \
+                    and "from dataclasses import dataclass, field\n" in text:
+                continue
+            if needed == "from urllib.parse import urlsplit\n" \
+                    and "from urllib.parse import unquote, urlsplit\n" in text:
+                continue
+            if needed not in text:
+                anchor = "import urllib.request\n"
+                if text.count(anchor) != 1:
+                    raise ValueError(
+                        f"{rel} has no single urllib.request import to anchor "
+                        "the upstream download helpers' imports on; re-derive "
+                        "the port against its current header instead of guessing.")
+                text = text.replace(anchor, anchor + needed, 1)
+                changed = True
+    _promote_helpers = 'def _sha512_base64(file: Path) -> str:\n    with file.open("rb") as handle:\n        return base64.b64encode(hashlib.file_digest(handle, "sha512").digest()).decode("ascii")\n\n\ndef _verify_blockmap_size(artifact: Path) -> None:\n    blockmap = artifact.with_name(artifact.name + ".blockmap")\n    if not blockmap.is_file():\n        raise ValueError(f"Missing DMG blockmap: {blockmap.name}")\n    try:\n        data = json.loads(gzip.decompress(blockmap.read_bytes()))\n    except (OSError, gzip.BadGzipFile, json.JSONDecodeError) as exc:\n        raise ValueError(f"Invalid DMG blockmap: {blockmap.name}") from exc\n    files = data.get("files") if isinstance(data, dict) else None\n    if not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict):\n        raise ValueError(f"Invalid DMG blockmap structure: {blockmap.name}")\n    sizes = files[0].get("sizes")\n    if not isinstance(sizes, list) or any(type(item) is not int or item < 0 for item in sizes):\n        raise ValueError(f"Invalid DMG blockmap chunk sizes: {blockmap.name}")\n    actual_size = artifact.stat().st_size\n    if sum(sizes) != actual_size:\n        raise ValueError(\n            f"DMG blockmap covers {sum(sizes)} bytes, but {artifact.name} is {actual_size} bytes"\n        )\n\n\ndef _require_feed_entry(feed_name: str, entries: list[dict], artifact: Path) -> None:\n    matches = [entry for entry in entries if entry.get("url") == artifact.name]\n    if len(matches) != 1:\n        raise ValueError(\n            f"macOS feed {feed_name} must list exactly one entry for {artifact.name}, found {len(matches)}"\n        )\n    entry = matches[0]\n    if entry.get("size") != artifact.stat().st_size or entry.get("sha512") != _sha512_base64(artifact):\n        raise ValueError(f"macOS feed {feed_name} disagrees with {artifact.name} on disk")\n\n\ndef _verify_mac_feed_dmg(root: Path, package: Path, dmg: Path, *, expect_feed: bool) -> None:\n    feeds = sorted(root.glob("*-mac.yml"))\n    if not feeds:\n        if expect_feed:\n            raise ValueError(f"Missing macOS update feed for {dmg.name}")\n        return\n    from scripts.releases.darwin import parse_mac_feed\n\n    for feed_path in feeds:\n        parsed = parse_mac_feed(feed_path.read_text(encoding="utf-8-sig"))\n        _require_feed_entry(feed_path.name, parsed["files"], package)\n        _require_feed_entry(feed_path.name, parsed["files"], dmg)\n\n\ndef _verify_macos_dmg(\n    root: Path,\n    arch: str,\n    package: Path,\n    expected_team: str,\n    *,\n    expect_feed: bool,\n) -> None:\n    dmg = single(root.glob(f"*-mac-{arch}.dmg"))\n    expected_name = package.name.removesuffix(".zip") + ".dmg"\n    if dmg.name != expected_name:\n        raise ValueError("macOS DMG filename differs from requested version")\n    subprocess.run(["codesign", "--verify", "--verbose=2", str(dmg)], check=True, timeout=60)\n    signature = subprocess.run(\n        ["codesign", "-dv", "--verbose=4", str(dmg)],\n        check=True,\n        capture_output=True,\n        text=True,\n        encoding="utf-8",\n        timeout=60,\n    )\n    dmg_team = re.search(r"^TeamIdentifier=([A-Z0-9]{10})$", signature.stderr, re.MULTILINE)\n    if not dmg_team or dmg_team.group(1) != expected_team:\n        raise ValueError("Signed DMG team differs from signed app")\n    _verify_blockmap_size(dmg)\n    _verify_mac_feed_dmg(root, package, dmg, expect_feed=expect_feed)\n'
+    _old_promote = "def promote(manifest: dict, root: Path, public_base: str) -> None:\n    # Feeds need the per-arch feed legs and APT indexes, not the packages: those are\n    # bound by the accepted candidate's sha256 receipts.\n    materialize(manifest, root, public_base=public_base, metadata_only=True)\n    # Every package and index must be complete before the first channel write, so a\n    # Termux release that staged no signed index cannot move the desktop feeds on its way out.\n    indexes = select_apt_indexes(manifest, root)\n    promote_desktop_feeds(manifest, root, public_base)\n    publish_apt_indexes(manifest, root, indexes, public_base)\n"
+    _new_promote = 'STABLE_DARWIN_DMG_CONTENT_TYPE = "application/x-apple-diskimage"\nSTABLE_DARWIN_DMG_DISPOSITION = \'attachment; filename="NastechBundled-mac-arm64.dmg"\'\nWINDOWS_MSIXBUNDLE_CONTENT_TYPE = "application/msixbundle"\n\n\ndef _windows_msixbundle_disposition(arch: str) -> str:\n    return f\'attachment; filename="NastechBundled-win-{arch}.msixbundle"\'\n\n\n@dataclass(frozen=True)\nclass WindowsAlias:\n    """One prepared mutable single-arch Windows .msixbundle channel alias."""\n\n    arch: str\n    dest_key: str\n    source: CopySource\n    sha256: str\n    needs_copy: bool\n\n\ndef _channel_windows_msixbundle_items(manifest: dict, public_base: str) -> dict[str, tuple[str, dict]]:\n    from scripts.releases import r2\n\n    files = manifest.get("files", [])\n    _, per_arch = select_windows_bundles(item["path"] for item in files)\n    if set(per_arch) != set(WINDOWS_ALIAS_ARCHES):\n        raise ValueError("Missing receipt-bound single-arch Windows .msixbundle pair in candidate manifest")\n    expected_digests = manifest.get("windowsAutoUpdate", {}).get("digests", {})\n    out: dict[str, tuple[str, dict]] = {}\n    for arch in WINDOWS_ALIAS_ARCHES:\n        bundle_name = per_arch[arch]\n        matches = [item for item in files if item.get("path") == bundle_name]\n        if len(matches) != 1:\n            raise ValueError(f"Missing receipt-bound Windows {arch} MSIXBUNDLE in candidate manifest: {bundle_name}")\n        item = matches[0]\n        source_key = r2.staging_key_for(manifest["archive"], bundle_name)\n        from scripts.releases.handoff import store\n\n        expected_url = store(public_base).public_artifact_url(public_base, source_key)\n        if (\n            item.get("url") != expected_url\n            or type(item.get("size")) is not int\n            or item["size"] <= 0\n            or not re.fullmatch(r"[a-f0-9]{64}", str(item.get("sha256", "")))\n            or item["sha256"] != expected_digests.get(arch)\n        ):\n            raise ValueError(f"Invalid Windows {arch} MSIXBUNDLE receipt in candidate manifest: {bundle_name}")\n        out[arch] = (source_key, item)\n    return out\n\n\ndef _compare_channel_release_order(channel: str, tag: str, existing_release: str, label: str) -> int:\n    from nastech_cli.update_channel import canary_timestamp, is_canary_tag, is_commit_tag, published_canary_timestamp\n    from scripts.releases import semver\n\n    if channel == "stable":\n        if is_canary_tag(existing_release) or is_commit_tag(existing_release):\n            raise ValueError(f"Refusing to overwrite non-stable {label}")\n        return semver.compare(release_version(tag), release_version(existing_release))\n    existing_stamp = published_canary_timestamp(existing_release)\n    tag_stamp = canary_timestamp(tag)\n    if existing_stamp is None or tag_stamp is None:\n        raise ValueError(f"Refusing to overwrite non-canary {label}")\n    if tag_stamp < existing_stamp:\n        return -1\n    return 1 if tag_stamp > existing_stamp else 0\n\n\ndef _check_windows_alias_state(\n    existing,\n    *,\n    channel: str,\n    tag: str,\n    arch: str,\n    expected_size: int,\n    expected_sha256: str,\n) -> bool:\n    if existing is None:\n        return True\n    label = f"Windows {arch} MSIXBUNDLE alias"\n    existing_release = existing.header("x-amz-meta-release")\n    if existing_release:\n        order = _compare_channel_release_order(channel, tag, existing_release, label)\n        if order < 0:\n            raise ValueError(f"Refusing to move the {channel} {label} backward")\n        if order == 0:\n            existing_sha = existing.header("x-amz-meta-sha256")\n            if existing_sha and existing_sha != expected_sha256:\n                raise ValueError(f"Refusing to replace published {channel} {label} version with different artifact")\n    matches_live = (\n        existing.header("content-length") == str(expected_size)\n        and existing.header("x-amz-meta-sha256") == expected_sha256\n        and existing.header("x-amz-meta-release") == tag\n        and existing.header("cache-control") == "no-store"\n        and existing.header("content-disposition") == _windows_msixbundle_disposition(arch)\n        and existing.header("content-type") == WINDOWS_MSIXBUNDLE_CONTENT_TYPE\n    )\n    return not matches_live\n\n\n@dataclass(frozen=True)\nclass WindowsAliases:\n    """One channel\'s primary per-arch Windows .msixbundle aliases for one accepted candidate.\n\n    ``prepare`` returns ``None`` unless the candidate\'s exact digests carry a reviewed VM proof\n    (``has_verified_windows_autoupdate``); otherwise it checks each alias\'s source object and its\n    order against the live alias before any feed moves. ``promote`` calls ``publish`` once, right\n    after the channel\'s Windows feed, so a failed copy or public read-back leaves the Termux\n    indexes and the stable downloads page on the previous release."""\n\n    tag: str\n    public_base: str\n    creds: dict[str, str] = field(repr=False)\n    base: str\n    bucket: str\n    aliases: tuple[WindowsAlias, ...]\n\n    @classmethod\n    def prepare(cls, manifest: dict, public_base: str, *, channel: str) -> WindowsAliases | None:\n        from scripts.releases import r2\n\n        if not has_verified_windows_autoupdate(manifest):\n            return None\n        creds, base, bucket = r2.credentials()\n        now = r2.amz_timestamp()\n        items = _channel_windows_msixbundle_items(manifest, public_base)\n        prepared: list[WindowsAlias] = []\n        for arch in WINDOWS_ALIAS_ARCHES:\n            source_key, item = items[arch]\n            source = r2.copy_source(creds, base, bucket, source_key, now, expected_size=item["size"])\n            dest_key = r2.channel_msixbundle_key_for(channel, arch)\n            needs_copy = _check_windows_alias_state(\n                r2.head_object(creds, base, bucket, dest_key, now),\n                channel=channel,\n                tag=manifest["tag"],\n                arch=arch,\n                expected_size=item["size"],\n                expected_sha256=item["sha256"],\n            )\n            prepared.append(\n                WindowsAlias(arch=arch, dest_key=dest_key, source=source, sha256=item["sha256"], needs_copy=needs_copy)\n            )\n        return cls(\n            tag=manifest["tag"], public_base=public_base, creds=creds, base=base, bucket=bucket,\n            aliases=tuple(prepared),\n        )\n\n    def publish(self) -> None:\n        from scripts.releases import r2\n\n        for alias in self.aliases:\n            if alias.needs_copy:\n                r2.copy_object(\n                    self.creds, self.base, self.bucket, alias.source, alias.dest_key, r2.amz_timestamp(),\n                    content_type=WINDOWS_MSIXBUNDLE_CONTENT_TYPE,\n                    content_disposition=_windows_msixbundle_disposition(alias.arch),\n                    metadata={"sha256": alias.sha256, "release": self.tag, "source": alias.source.key},\n                )\n            _verify_public_head_size(self.public_base, alias.dest_key, alias.source.size)\n\n\ndef _stable_darwin_dmg_item(manifest: dict, public_base: str) -> tuple[str, dict]:\n    from scripts.releases import r2\n\n    macos = single(row for row in manifest["packages"] if row["platform"] == "macos" and row["arch"] == "arm64")\n    files = manifest.get("files", [])\n    by_url = {item["url"]: item for item in files}\n    zip_item = by_url.get(macos["artifact"]["url"])\n    if zip_item is None or not str(zip_item.get("path", "")).endswith(".zip"):\n        raise ValueError("Missing receipt-bound macOS ZIP in candidate manifest")\n    dmg_name = zip_item["path"].removesuffix(".zip") + ".dmg"\n    matches = [item for item in files if item.get("path") == dmg_name]\n    if len(matches) != 1:\n        raise ValueError(f"Missing receipt-bound macOS DMG in candidate manifest: {dmg_name}")\n    dmg_item = matches[0]\n    source_key = r2.staging_key_for(manifest["archive"], dmg_name)\n    from scripts.releases.handoff import store\n\n    expected_url = store(public_base).public_artifact_url(public_base, source_key)\n    if (\n        dmg_item.get("url") != expected_url\n        or type(dmg_item.get("size")) is not int\n        or dmg_item["size"] <= 0\n        or not re.fullmatch(r"[a-f0-9]{64}", str(dmg_item.get("sha256", "")))\n    ):\n        raise ValueError(f"Invalid macOS DMG receipt in candidate manifest: {dmg_name}")\n    return source_key, dmg_item\n\n\ndef _check_stable_dmg_state(\n    existing,\n    *,\n    tag: str,\n    expected_size: int,\n    expected_sha256: str,\n) -> bool:\n    from nastech_cli.update_channel import is_canary_tag, is_commit_tag\n    from scripts.releases import semver\n\n    if existing is None:\n        return True\n    existing_release = existing.header("x-amz-meta-release")\n    if existing_release:\n        if is_canary_tag(existing_release) or is_commit_tag(existing_release):\n            raise ValueError("Refusing to overwrite non-stable macOS DMG alias")\n        existing_version = release_version(existing_release)\n        order = semver.compare(release_version(tag), existing_version)\n        if order < 0:\n            raise ValueError("Refusing to move the stable macOS DMG backward")\n        if order == 0:\n            existing_sha = existing.header("x-amz-meta-sha256")\n            if existing_sha and existing_sha != expected_sha256:\n                raise ValueError("Refusing to replace published stable macOS DMG version with different artifact")\n    matches_live = (\n        existing.header("content-length") == str(expected_size)\n        and existing.header("x-amz-meta-sha256") == expected_sha256\n        and existing.header("x-amz-meta-release") == tag\n        and existing.header("cache-control") == "no-store"\n        and existing.header("content-disposition") == STABLE_DARWIN_DMG_DISPOSITION\n        and existing.header("content-type") == STABLE_DARWIN_DMG_CONTENT_TYPE\n    )\n    return not matches_live\n\n\ndef _check_stable_page_state(\n    existing: tuple[bytes, str] | None,\n    *,\n    tag: str,\n    page_bytes: bytes,\n) -> tuple[bytes | None, dict[str, str] | None]:\n    """The page bytes this promotion makes live (None: the page is not this promotion\'s to write\n    or read back), and the conditions for writing them (None: nothing to write).\n\n    A page that already describes a newer stable release stays as it is; a canary page at this\n    key fails closed. Feed order is checked before promotion, so a newer stable page can only come\n    from render-builds-table\'s `complete` step rendering a newer release while this older advance\n    was pending; refusing would wedge the sequencer, which advances oldest first."""\n    from nastech_cli.update_channel import published_canary_timestamp\n    from scripts.releases.downloads_page import recorded_build, supersedes\n\n    if existing is None:\n        return page_bytes, {"If-None-Match": "*"}\n    existing_bytes, etag = existing\n    existing_page = existing_bytes.decode("utf-8", errors="replace")\n    if not supersedes(existing_page, tag):\n        if published_canary_timestamp(recorded_build(existing_page)) is not None:\n            raise ValueError("Refusing to keep or replace a canary downloads page at the stable key")\n        print(f"::warning::the stable downloads page already describes a release newer than {tag}; "\n              "leaving it unchanged")\n        return None, None\n    if existing_bytes == page_bytes:\n        return page_bytes, None\n    return page_bytes, {"If-Match": etag}\n\n\n@dataclass(frozen=True)\nclass StableDownloads:\n    """The stable macOS DMG alias and downloads page for one accepted candidate.\n\n    ``prepare`` runs every check (the DMG receipt, its source object and the single-copy limit,\n    the order against the live alias and page) before any feed moves. ``promote`` calls\n    ``publish_dmg`` right after the macOS feed, so a failed copy leaves the Windows and Termux\n    pointers on the previous release, and ``publish_page`` after every feed pointer, so a failed\n    feed write leaves the page there too. Each object this promotion writes or finds already in\n    place is read back through the public origin."""\n\n    tag: str\n    public_base: str\n    creds: dict[str, str] = field(repr=False)\n    base: str\n    bucket: str\n    source_dmg: CopySource\n    dmg_sha256: str\n    dmg_needs_copy: bool\n    page_bytes: bytes | None = field(repr=False)\n    page_conditions: dict[str, str] | None\n\n    @classmethod\n    def prepare(cls, manifest: dict, public_base: str) -> StableDownloads:\n        from scripts.releases import r2\n        from scripts.releases.channels import R2ChannelStore\n        from scripts.releases.downloads_page import DEFAULT_REPO, render_channel_page_from_manifest\n\n        source_dmg_key, dmg_item = _stable_darwin_dmg_item(manifest, public_base)\n        repo = os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO\n        page_bytes = render_channel_page_from_manifest(manifest, public_base, repo=repo).encode("utf-8")\n        creds, base, bucket = r2.credentials()\n        now = r2.amz_timestamp()\n        source_dmg = r2.copy_source(creds, base, bucket, source_dmg_key, now, expected_size=dmg_item["size"])\n        dmg_needs_copy = _check_stable_dmg_state(\n            r2.head_object(creds, base, bucket, r2.channel_dmg_key_for("stable"), now),\n            tag=manifest["tag"],\n            expected_size=dmg_item["size"],\n            expected_sha256=dmg_item["sha256"],\n        )\n        page_bytes, page_conditions = _check_stable_page_state(\n            R2ChannelStore(creds, base, bucket).get(r2.channel_page_key_for("stable")),\n            tag=manifest["tag"],\n            page_bytes=page_bytes,\n        )\n        return cls(\n            tag=manifest["tag"], public_base=public_base, creds=creds, base=base, bucket=bucket,\n            source_dmg=source_dmg, dmg_sha256=dmg_item["sha256"],\n            dmg_needs_copy=dmg_needs_copy, page_bytes=page_bytes, page_conditions=page_conditions,\n        )\n\n    def publish_dmg(self) -> None:\n        from scripts.releases import r2\n\n        dmg_key = r2.channel_dmg_key_for("stable")\n        if self.dmg_needs_copy:\n            r2.copy_object(\n                self.creds, self.base, self.bucket, self.source_dmg, dmg_key, r2.amz_timestamp(),\n                content_type=STABLE_DARWIN_DMG_CONTENT_TYPE,\n                content_disposition=STABLE_DARWIN_DMG_DISPOSITION,\n                metadata={"sha256": self.dmg_sha256, "release": self.tag, "source": self.source_dmg.key},\n            )\n        _verify_public_head_size(self.public_base, dmg_key, self.source_dmg.size)\n\n    def publish_page(self) -> None:\n        from scripts.releases import r2\n\n        if self.page_bytes is None:\n            return\n        page_key = r2.channel_page_key_for("stable")\n        if self.page_conditions is not None:\n            r2.put_object(\n                self.creds, self.base, self.bucket, page_key, self.page_bytes, r2.amz_timestamp(),\n                "text/html; charset=utf-8", self.page_conditions,\n            )\n        _verify_public_bytes(self.public_base, page_key, self.page_bytes)\n\n\ndef promote(manifest: dict, root: Path, public_base: str) -> None:\n    """Point the release\'s channel at an accepted candidate: the Windows App Installer feed, the\n    merged macOS feed, the stable macOS DMG alias and downloads page, the VM-verified Windows\n    .msixbundle aliases, and the Termux APT indexes. ``release_channel`` picks stable or canary."""\n    from scripts.releases.r2 import finalize\n\n    channel = release_channel(manifest["tag"])\n    # Feeds need the per-arch feed legs and APT indexes, not the packages: those are\n    # bound by the accepted candidate\'s sha256 receipts.\n    materialize(manifest, root, public_base=public_base, metadata_only=True)\n    windows = next(r for r in manifest["packages"] if r["platform"] == "windows")\n    uri = f"{public_base.rstrip(\'/\')}/releases/win32/{channel}/{channel}.appinstaller"\n    appinstaller = root / f"{channel}.appinstaller"\n    stable_downloads: StableDownloads | None = None\n    if channel == "stable":\n        write_appinstaller(appinstaller, identity=windows["identity"], publisher=windows["publisher"],\n                           version=windows["version"], self_uri=uri, artifact_uri=windows["artifact"]["url"])\n        stable_downloads = StableDownloads.prepare(manifest, public_base)\n    windows_aliases = WindowsAliases.prepare(manifest, public_base, channel=channel)\n    apt = root / "apt"\n    indexes = sorted(p for p in apt.rglob("*") if p.is_file() and not p.relative_to(apt).as_posix().startswith("pool/") and "/by-hash/" not in p.relative_to(apt).as_posix())\n    indexes.sort(key=lambda p: p.name == "InRelease")\n    # Termux is opt-in: a release that did not build it leaves the APT channel\n    # on the previous Termux release, and ships no indexes to publish.\n    termux = any(row["platform"] == "termux" for row in manifest["packages"])\n    if termux and not any(p.name == "InRelease" for p in indexes):\n        raise ValueError("Missing signed APT index")\n    if not termux and indexes:\n        raise ValueError("APT indexes staged for a release without a Termux candidate")\n    # Every package and index must exist before the first channel write.\n    # The merged feed points at the attempt archive; the version stays plain.\n    finalize(tag=manifest["tag"], dir=root, archive=manifest["archive"], verify_bytes=False)\n    publish_pointer = _pointer_publisher(manifest["tag"], public_base)\n    if stable_downloads is not None:\n        stable_downloads.publish_dmg()\n        publish_pointer("releases/win32/stable/stable.appinstaller", appinstaller)\n    else:\n        # The canary feed keeps its bundle beside it, as it always has: canary archives are pruned\n        # after 14 days (scripts/releases/r2.py prune-canaries), and a quiet fortnight must not\n        # leave the live feed pointing at a deleted archive. The bytes are the accepted bundle,\n        # re-checked against their receipt digest before they are copied.\n        paths = {item["url"]: item["path"] for item in manifest["files"]}\n        bundle_name = paths[windows["artifact"]["url"]]\n        materialize(manifest, root, public_base=public_base, only={bundle_name})\n        publish_canary_appinstaller(root, tag=manifest["tag"], variant="bundled", bundle=root / bundle_name,\n                                    identity=windows["identity"], publisher=windows["publisher"],\n                                    version=windows["version"], public_base=public_base)\n        publish_pointer(f"releases/win32/canary/{appinstaller.name}", appinstaller, upload=False)\n    if windows_aliases is not None:\n        windows_aliases.publish()\n    for file in indexes:\n        publish_pointer(f"releases/termux/{channel}/{file.relative_to(apt).as_posix()}", file)\n    if stable_downloads is not None:\n        stable_downloads.publish_page()\n'
+    _release_version_fn = 'def release_version(tag: str) -> str:\n    """The version a stable or canary tag publishes; packages are named after it."""\n    from nastech_cli.update_channel import release_version as version_for\n\n    version = version_for(tag)\n    if version is None:\n        raise ValueError(f"Not a release tag: {tag!r}")\n    return version\n'
+    promote_helpers_applied = "_require_feed_entry" not in text
+    if promote_helpers_applied:
+        anchor = "def materialize("
+        if text.count(anchor) != 1:
+            raise ValueError(
+                f"{rel} carries no single materialize definition to anchor "
+                "the upstream macOS feed-verification helpers on; re-derive "
+                "the promote adoption against its current layout instead of guessing.")
+        text = text.replace(anchor, _promote_helpers + "\n\n" + anchor, 1)
+        changed = True
+    elif _promote_helpers not in text:
+        raise ValueError(
+            f"{rel} feed-verification helpers have moved; re-derive the "
+            "promote adoption against its current body instead of guessing.")
+    promote_applied = text.count(_old_promote) == 1
+    if promote_applied:
+        text = text.replace(_old_promote, _new_promote, 1)
+        changed = True
+    elif _new_promote not in text and "def promote(" in text:
+        raise ValueError(
+            f"{rel} promote() has moved; re-derive the upstream promote "
+            "adoption against its current body instead of guessing.")
+    if promote_applied or _new_promote in text or promote_helpers_applied:
+        # The transplanted bodies' own imports and helpers, which the fork
+        # file's header does not carry.
+        if "from dataclasses import dataclass, field\n" not in text:
+            if text.count("from dataclasses import dataclass\n") != 1:
+                raise ValueError(
+                    f"{rel} has no single dataclass import to extend with "
+                    "field for the promote adoption; re-derive it against "
+                    "its current header instead of guessing.")
+            text = text.replace(
+                "from dataclasses import dataclass\n",
+                "from dataclasses import dataclass, field\n", 1)
+            changed = True
+        for needed in ("import gzip\n", "import shutil\n"):
+            if needed not in text:
+                anchor = "import urllib.request\n"
+                if text.count(anchor) != 1:
+                    raise ValueError(
+                        f"{rel} has no single urllib.request import to anchor "
+                        "the promote adoption's imports on; re-derive it "
+                        "against its current header instead of guessing.")
+                text = text.replace(anchor, needed + anchor, 1)
+                changed = True
+        if "from urllib.parse import unquote, urlsplit\n" not in text:
+            if text.count("from urllib.parse import urlsplit\n") != 1:
+                raise ValueError(
+                    f"{rel} has no single urlsplit import to extend with "
+                    "unquote for the promote adoption; re-derive it against "
+                    "its current header instead of guessing.")
+            text = text.replace(
+                "from urllib.parse import urlsplit\n",
+                "from urllib.parse import unquote, urlsplit\n", 1)
+            changed = True
+        if "if TYPE_CHECKING:" not in text:
+            if text.count("from typing import Iterable\n") != 1:
+                raise ValueError(
+                    f"{rel} has no single typing Iterable import to extend "
+                    "with TYPE_CHECKING for the promote adoption; re-derive "
+                    "it against its current header instead of guessing.")
+            text = text.replace(
+                "from typing import Iterable\n",
+                "from typing import TYPE_CHECKING, Iterable\n", 1)
+            stable_lines = [line for line in text.splitlines(keepends=True)
+                            if line.startswith("from scripts.releases.stable import")]
+            if len(stable_lines) != 1:
+                raise ValueError(
+                    f"{rel} has no single stable import to anchor the "
+                    "CopySource TYPE_CHECKING block on; re-derive the "
+                    "promote adoption against its current header instead of guessing.")
+            text = text.replace(
+                stable_lines[0],
+                stable_lines[0] + "\nif TYPE_CHECKING:\n    from scripts.releases.r2 import CopySource\n", 1)
+            changed = True
+        if "def release_version(" not in text:
+            anchor = "def release_channel("
+            if text.count(anchor) != 1:
+                raise ValueError(
+                    f"{rel} has no single release_channel definition to anchor "
+                    "release_version on; re-derive the promote adoption "
+                    "against its current header instead of guessing.")
+            text = text.replace(anchor, _release_version_fn + "\n\n" + anchor, 1)
+            changed = True
+    if not changed:
+        return []
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return [rel]
 
 
 def _reconcile_validate_installed_ld_paths(dst: str) -> list[str]:
@@ -8084,6 +9055,140 @@ _CHANNEL_SEAM_SURFACES = (
 
 class ChannelStoreSeamAnchorError(ValueError):
     """The channel plane moved, so the fork's store selection could not be re-applied."""
+
+
+def _reconcile_handoff_env_pins_after_replay(dst: str) -> list[str]:
+    """Re-pin ``RELEASE_HANDOFF_STORE`` after the divergence replay.
+
+    The handoff plane rule runs before the replay, and the replay's
+    fork-preferred hunks restore the fork workflow env blocks -- which
+    carry the channel pin and a comment explaining why handoff reads
+    follow the R2 default, but no handoff pin.  Without the pin a run
+    resolves its store from a stale bucket variable while its legs
+    staged to GitHub draft assets.  Rewrite the fork env shape to the
+    pinned form; fail closed on any other shape.
+    """
+    edits = {
+        ".github/workflows/desktop-bundled-release.yml": (
+            "  RELEASE_CHANNEL_STORE: github\n"
+            "  # The handoff plane (each leg's packages, blockmaps and receipts) uses the\n"
+            "  # default R2 store. A GitHub-Releases handoff 404s on asset upload and leaves\n"
+            "  # releases with zero assets.\n"
+            "  RELEASE_CLAIM_TAG: ${{ inputs.claim-tag }}\n",
+            "  RELEASE_CHANNEL_STORE: github\n"
+            "  RELEASE_HANDOFF_STORE: github\n"
+            "  RELEASE_CLAIM_TAG: ${{ inputs.claim-tag }}\n",
+        ),
+        ".github/workflows/desktop-bundle-smoke.yml": (
+            "  RELEASE_CHANNEL_STORE: github\n"
+            "  # Handoff reads use the default R2 store, the same plane the release legs write.\n",
+            "  RELEASE_CHANNEL_STORE: github\n"
+            "  RELEASE_HANDOFF_STORE: github\n",
+        ),
+    }
+    fixed: list[str] = []
+    for rel, (old, new) in edits.items():
+        path = os.path.join(dst, rel)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        if new in text or "RELEASE_HANDOFF_STORE:" in text:
+            # Already pinned (the pre-replay pin may sit non-contiguously).
+            continue
+        if "RELEASE_CHANNEL_STORE:" not in text:
+            # A seed predating the channel seam carries no pin to re-apply.
+            continue
+        if text.count(old) != 1:
+            raise ValueError(
+                f"{rel} carries neither the pinned handoff env block nor "
+                "its fork predecessor; re-derive the pin against the "
+                "current workflow env instead of guessing.")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text.replace(old, new, 1))
+        fixed.append(rel)
+    # Draft release assets are not public: every bundled job that runs the
+    # handoff needs the runner token in its job env, and the smoke fetch
+    # names no public origin.  The pre-replay handoff edits add both, and
+    # the replay's fork-preferred hunks restore the fork jobs without
+    # them -- re-apply the two shapes the fork copies lack.
+    bundled_rel = ".github/workflows/desktop-bundled-release.yml"
+    bundled_path = os.path.join(dst, bundled_rel)
+    if os.path.isfile(bundled_path):
+        with open(bundled_path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines(keepends=True)
+        updated = _pin_handoff_job_tokens(lines, bundled_rel)
+        if updated != lines:
+            with open(bundled_path, "w", encoding="utf-8") as fh:
+                fh.write("".join(updated))
+            if bundled_rel not in fixed:
+                fixed.append(bundled_rel)
+    smoke_rel = ".github/workflows/desktop-bundle-smoke.yml"
+    smoke_path = os.path.join(dst, smoke_rel)
+    if os.path.isfile(smoke_path):
+        with open(smoke_path, encoding="utf-8") as fh:
+            text = fh.read()
+        fetched = "scripts.releases.handoff fetch --public-base \"$PUBLIC_BASE\" "
+        if fetched in text:
+            text = text.replace(
+                fetched, "scripts.releases.handoff fetch ", 1)
+            with open(smoke_path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            if smoke_rel not in fixed:
+                fixed.append(smoke_rel)
+    return fixed
+
+
+def _pin_handoff_job_tokens(lines: list[str], rel: str) -> list[str]:
+    """Insert ``GH_TOKEN`` into the env of bundled jobs that run the handoff."""
+    out: list[str] = []
+    index = 0
+    in_jobs = False
+    while index < len(lines):
+        if re.match(r"^jobs:\s*$", lines[index].rstrip("\n")):
+            in_jobs = True
+            out.append(lines[index])
+            index += 1
+            continue
+        if in_jobs and re.match(r"^[A-Za-z0-9_-]+:", lines[index]):
+            in_jobs = False
+        header = re.match(r"^  ([a-z0-9-]+):\s*$", lines[index].rstrip("\n")) \
+            if in_jobs else None
+        if header is None:
+            out.append(lines[index])
+            index += 1
+            continue
+        start = index
+        index += 1
+        while index < len(lines) \
+                and not re.match(r"^  [A-Za-z0-9_-]+:\s*$", lines[index].rstrip("\n")):
+            index += 1
+        block = lines[start:index]
+
+        def _runs_handoff(line: str) -> bool:
+            stripped = line.strip()
+            return "scripts.releases.handoff" in stripped \
+                and not stripped.startswith("#") \
+                and ("python -m " in stripped or stripped.startswith("- run:"))
+
+        # Stage-commit jobs run the handoff through the shared
+        # ``*stage-commit-steps`` anchor, so their own block names no
+        # invocation; the job name is the tell.
+        if not any(_runs_handoff(line) for line in block) \
+                and not header.group(1).startswith("stage-commit-"):
+            out.extend(block)
+            continue
+        if any(re.match(r"^      GH_TOKEN:", line) for line in block):
+            out.extend(block)
+            continue
+        env_at = next((i for i, line in enumerate(block)
+                       if re.match(r"^    env:(\s|&|$)", line.rstrip("\n"))), None)
+        if env_at is None:
+            block[1:1] = ["    env:\n", "      GH_TOKEN: ${{ github.token }}\n"]
+        else:
+            block.insert(env_at + 1, "      GH_TOKEN: ${{ github.token }}\n")
+        out.extend(block)
+    return out
 
 
 def _reconcile_channel_store_selection(dst: str) -> list[str]:
@@ -11849,6 +12954,11 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     # so an upstream deletion of that region must not silently drop them.
     ".github/workflows/tests-os.yml",
     ".github/workflows/windows-install-update-e2e.yml",
+    ".github/workflows/docs-search-monitor.yml",
+    # The fork's docs-site-checks workflow drives the site checks through the
+    # fork's own just recipes; upstream moved the same workflow onto direct
+    # python/npm invocations, so the fork's side wins the collided hunks.
+    ".github/workflows/docs-site-checks.yml",
     "scripts/bundles/release_artifacts.py",
     "scripts/releases/channel_publish.py",
     "scripts/releases/channel_releases.py",
@@ -11861,6 +12971,16 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     "tests/scripts/test_release_lanes.py",
     "tests/scripts/test_stable_release.py",
     "tests/scripts/test_release_version_from_ref.py",
+    # The macOS update-ZIP owner-writeability fix (#138659) is the fork's own
+    # release fix; upstream's older copy of this test predates it, so the fork's
+    # side is the answer when both rewrote the same region.
+    "tests/scripts/test_macos_channel_artifact_record.py",
+    # The fork owns the dependency-pin plane outright: its security pins
+    # (glob/minimatch) and its published-UI line are deliberate fork edits, so
+    # a fork-vs-upstream rewrite of the same workspace region resolves to the
+    # fork.  ``pnpm-lock.yaml`` itself stays with its dedicated resolver, which
+    # is fail-closed on exactly the drift those tests pin down.
+    "pnpm-workspace.yaml",
     # The fork's canary policy keeps Termux on (its lanes.py is fork-preferred
     # above); upstream's graph test now asserts the opposite, so the fork's
     # copy wins its hunks.
@@ -12024,6 +13144,14 @@ _FORK_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("def test_public_reads_of_plus_tagged_keys_use_the_raw_path",),
         ("def test_copy_object_", "def test_time_budget_"),
     ),
+    # The fork rewrote the discovery check around its registry scan helpers
+    # (and its test imports ``unreached_registrations`` from it); upstream's
+    # AST copy lacks the symbol, so the fork side owns the file whole.
+    "scripts/check_tool_discovery.py": (
+        ("def module_registers_tools(",),
+        ("def unreached_registrations(",),
+        ("def module_registers_tools(",),
+    ),
 }
 
 #: The mirror table: the branded upstream side owns these files because the
@@ -12060,12 +13188,82 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
     ),
     # The fork's transport helpers are re-applied after the replay by
     # _reconcile_r2_fork_deltas; the file body itself is upstream's current
-    # download/cancellation plane, which the fork adopted wholesale.
+    # download/cancellation plane, which the fork adopted wholesale.  The
+    # merged fork main now carries that upstream body too, so the old
+    # fork-side absence anchor no longer discriminates; the fork-delta
+    # symbols on the fork side are the guard.
     "scripts/releases/r2.py": (
         ("def _wait_for_retry(", "class _DownloadCancelled",
          "def download_public_object("),
         ("def public_artifact_path(", "class OutsideArchive"),
-        ("def _wait_for_retry(",),
+        (),
+    ),
+    # Upstream switched the icon-generation test to defusedxml and added
+    # rewrite-preservation cases the fork copy lacks; the fork side holds
+    # no test the branded text lacks, so upstream owns the file whole.
+    "tests/scripts/test_icon_generation_exit.py": (
+        ("from defusedxml import ElementTree as SafeET",
+         "def test_rewrite_replaces_a_container_whose_smaller_frame_changed"),
+        ("composed = ET.fromstring",),
+        ("from defusedxml import ElementTree as SafeET",),
+    ),
+    # Upstream rebuilt the installed-proof env into build_validation_env
+    # with process-tree teardown helpers; the fork's short copy predates
+    # the rebuild, so a clean replay takes the stale fork file whole.
+    # The fork's only non-brand divergence is two LD_LIBRARY_PATH
+    # entries, re-applied after the replay (see
+    # _reconcile_validate_installed_ld_paths).
+    "scripts/termux/validate_installed.py": (
+        ("def build_validation_env", "def _wait_processes_gone", "def proof_home_dir"),
+        ("def stop_child_tree(", "def validate_update_refusal("),
+        ("def build_validation_env",),
+    ),
+    # The install-e2e leg workflows are upstream's leg_retry shape since the
+    # fold to one retrying step; the fork's copies predate it and carry a
+    # bootstrap_skip guard whose producer the candidate's tests/install
+    # scripts do not have.  A clean replay keeps the stale fork copies whole
+    # (upstream did not change them since the baseline), so the branded
+    # shape is claimed whole-file here instead of only on conflict hunks.
+    ".github/workflows/install-e2e-macos-run.yml": (
+        ("leg_retry.py", "--phase stage --phase install --phase update --",
+         "NASTECH_E2E_WORKROOT"),
+        ("steps.install.outputs.bootstrap_skip != 'unavailable'",),
+        ("leg_retry.py", "NASTECH_E2E_WORKROOT"),
+    ),
+    ".github/workflows/install-e2e-windows-run.yml": (
+        ("leg_retry.py", "--phase verify-stamp", "NASTECH_E2E_WORKROOT"),
+        ("steps.install.outputs.bootstrap_skip != 'unavailable'",),
+        ("leg_retry.py",),
+    ),
+    ".github/workflows/install-e2e-run.yml": (
+        ("leg_retry.py", "psutil==7.2.2"),
+        ("Run install + update E2E",),
+        ("leg_retry.py",),
+    ),
+    # Per-journey matrix jobs (one runner per journey file) replaced the
+    # single serial install-update job; the fork's budgets for the serial
+    # shape are re-applied on the new shape by _reconcile_ci_runner_budgets.
+    ".github/workflows/windows-install-update-e2e.yml": (
+        ("name: Plan Windows install + update journeys", "matrix.shard"),
+        ("NASTECH_TEST_WORKERS: '4'",),
+        ("name: Plan Windows install + update journeys",),
+    ),
+    # The OS lanes split into per-OS jobs (os-tests-win-arm64 separated so
+    # non-ARM64 PRs skip it); the fork's sliced copy predates the split and
+    # its file-timeout insertion is re-applied by _reconcile_ci_runner_budgets.
+    ".github/workflows/tests-os.yml": (
+        ("os-tests-win-arm64:", "matrix.workers"),
+        ("NASTECH_TEST_SLICE",),
+        ("os-tests-win-arm64:",),
+    ),
+    # The smoke test's release-store form is engine-converted from
+    # upstream's R2-fixture form by the handoff plane edits; a clean
+    # replay against the fork's older test would silently restore the
+    # R2-fixture version the converted workflows no longer satisfy.
+    "tests/ci/test_desktop_bundle_smoke.py": (
+        ("def handoff_env(",),
+        ("def transport_env(",),
+        ("def handoff_env(",),
     ),
 }
 
@@ -12083,7 +13281,21 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
     ".github/workflows/e2e-desktop-core.yml": (
         "Desktop core E2E (Linux", "Desktop core E2E (Linux"),
     "scripts/releases/r2.py": ("def signed_request(", "def signed_request("),
+    "tests/scripts/test_icon_generation_exit.py": (
+        "def test_rewrite_replaces_a_container_whose_smaller_frame_changed",
+        "composed = ET.fromstring"),
+    "scripts/termux/validate_installed.py": (
+        "def build_validation_env(", "def validate_update_refusal("),
+    ".github/workflows/install-e2e-macos-run.yml": ("leg_retry.py", "bootstrap_skip"),
+    ".github/workflows/install-e2e-windows-run.yml": ("leg_retry.py", "bootstrap_skip"),
+    ".github/workflows/install-e2e-run.yml": ("leg_retry.py", "Run install + update E2E"),
+    ".github/workflows/windows-install-update-e2e.yml": (
+        "Plan Windows install + update journeys", "NASTECH_TEST_WORKERS"),
+    ".github/workflows/tests-os.yml": ("os-tests-win-arm64:", "NASTECH_TEST_SLICE:"),
+    "tests/ci/test_desktop_bundle_smoke.py": (
+        "def handoff_env(", "def transport_env("),
     "tests/scripts/test_release_r2.py": ("r2_server", "r2_server"),
+    "scripts/check_tool_discovery.py": ("def main(", "def unreached_registrations("),
     "scripts/releases/job_groups.py": ("JOB_GROUPS", "JOB_GROUPS"),
     "scripts/bundles/payload.py": ("INERT_SNAPSHOT_DIRS", "INERT_SNAPSHOT_DIRS"),
     "tests/scripts/test_bundle_payload.py": (
@@ -12353,6 +13565,60 @@ def _dependency_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
             index += 1
         blocks.append((key, block))
     return blocks
+
+
+def _dedupe_identical_lockfile_section_keys(
+    lines: list[str], section: str,
+) -> list[str] | None:
+    """Drop repeated identical blocks for the same key in a lock section.
+
+    Conflicted-hunk resolution at hunk granularity can re-insert unchanged
+    blocks a hunk happens to span that are also present outside the hunk
+    (git prints unchanged context as part of a conflicted region); pnpm
+    rejects any duplicate mapping key even when both copies are byte-for-byte
+    identical.  Repeated keys are dropped only when the repeated block is
+    identical (ignoring trailing blank separation); a key repeated with
+    differing content returns ``None`` so the caller fails closed.
+    """
+    spans = _lockfile_top_level_spans(lines)
+    if section not in spans:
+        return lines
+    start, end = spans[section]
+    segment = lines[start + 1:end]
+    key_re = re.compile(r"^  ('(?:[^']|'')*'|[^:\s][^:]*):")
+    out: list[str] = []
+    seen: dict[str, list[str]] = {}
+    index = 0
+    while index < len(segment):
+        line = segment[index]
+        key_match = key_re.match(line.rstrip("\n")) if line.strip() else None
+        if key_match is None:
+            out.append(line)
+            index += 1
+            continue
+        key = key_match.group(1)
+        if key.startswith("'"):
+            key = key[1:-1].replace("''", "'")
+        block_start = index
+        index += 1
+        while index < len(segment):
+            nested = segment[index]
+            if nested.startswith("  ") and not nested.startswith("   "):
+                if key_re.match(nested.rstrip("\n")):
+                    break
+            index += 1
+        block = segment[block_start:index]
+        comparable = list(block)
+        while comparable and not comparable[-1].strip():
+            comparable.pop()
+        rendered = "".join(comparable)
+        if key in seen:
+            if rendered == seen[key][0]:
+                continue  # identical repeat; drop it, keep one copy + separator
+            return None
+        seen[key] = [rendered]
+        out.extend(block)
+    return lines[:start + 1] + out + lines[end:]
 
 
 def _resolve_hunks_taking_ours_keep_manifest_deps(
@@ -12911,6 +14177,17 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
             insert_at -= 1
         lines = lines[:insert_at] + restored + ["\n"] + lines[insert_at:]
 
+    # Conflicted-hunk resolution replays a hunk's unchanged spans verbatim,
+    # which can re-insert a key that also sits outside the hunk; the restore
+    # pass above can likewise re-add a key a conflicted hunk already kept.
+    # pnpm refuses any duplicate mapping key, so collapse repeated identical
+    # blocks; a repeated key with differing content fails closed.
+    for section in ("packages", "snapshots"):
+        deduped = _dedupe_identical_lockfile_section_keys(lines, section)
+        if deduped is None:
+            return None
+        lines = deduped
+
     # The top-level overrides records are declarations too: pnpm compares
     # them against pnpm-workspace.yaml, so a clean merge that kept fork
     # override values (or dropped the fork pins) fails the frozen install
@@ -12947,6 +14224,107 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     elif rendered:
         lines = ["overrides:\n", *rendered, "\n", *lines]
     return "".join(lines)
+
+
+def _reconcile_npmrc_min_release_age_exclude_brand(dst: str, rules: BrandingRules) -> list[str]:
+    """Brand scoped package names on npmrc release-age exemption directives.
+
+    ``.npmrc`` comment-locked branding intentionally leaves directives byte-
+    identical; a ``min-release-age-exclude[]`` value can nevertheless name an
+    upstream-scoped package.  Rename only that value through the branding
+    rules, preserving every other directive and comment byte-for-byte.
+    """
+    changed: list[str] = []
+    prefix = "min-release-age-exclude[]="
+    for rel in _walk_files(dst):
+        if not rel.endswith(".npmrc"):
+            continue
+        path = os.path.join(dst, rel)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        lines = text.splitlines(keepends=True)
+        out: list[str] = []
+        file_changed = False
+        for line in lines:
+            body = line.rstrip("\r\n")
+            ending = line[len(body):]
+            if body.startswith(prefix):
+                value = body[len(prefix):]
+                rewritten = rules.transform_text(value)
+                if rewritten != value:
+                    line = prefix + rewritten + ending
+                    file_changed = True
+            out.append(line)
+        if not file_changed:
+            continue
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write("".join(out))
+        changed.append(rel.replace(os.sep, "/"))
+    return sorted(changed)
+
+
+def _reconcile_pnpm_minimum_release_age_exclusions(dst: str) -> list[str]:
+    """Keep upstream release-age exemptions for packages the merged lock needs.
+
+    The fork-preferred replay resolves collided ``minimumReleaseAgeExclude``
+    hunks with the fork's side; upstream's exemptions inside those hunks are
+    not unioned in.  The generated lock, meanwhile, can carry packages
+    upstream added since the fork's baseline whose publish time is inside the
+    release-age window.  pnpm rejects those lockfile entries unless the
+    exemption is present.  Add only exemptions upstream itself carries for
+    packages known to appear in the merged lock, preserving every fork entry;
+    nothing else about ``minimumReleaseAge`` changes.
+    """
+    rel = "pnpm-workspace.yaml"
+    path = os.path.join(dst, rel)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    additions = [
+        (
+            "@nastech-research/ui@0.19.2",
+            "'@nastech-research/ui@0.19.2'  # upstream: 0.19.1 without the licensed "
+            "font files (Collapse, Rules, Mondwest, Neuebit); same code",
+        ),
+        (
+            "tar@7.5.24",
+            "tar@7.5.24  # GHSA-ph3c-p786-j4rp (high, non-finite PAX size); "
+            "the other tar advisories need 8.x",
+        ),
+    ]
+    lines = text.splitlines(keepends=True)
+    spans = _lockfile_top_level_spans(lines)
+    if "minimumReleaseAgeExclude" not in spans:
+        return []
+    start, end = spans["minimumReleaseAgeExclude"]
+    existing_keys: set[str] = set()
+    for line in lines[start + 1:end]:
+        match = re.match(r"^\s+-\s+('(?:[^']|'')*'|[^:\s][^:]*?)(?:\s+#.*)?\s*$", line.rstrip("\n"))
+        if match is None:
+            continue
+        key = match.group(1)
+        if key.startswith("'"):
+            key = key[1:-1].replace("''", "'")
+        existing_keys.add(key.strip())
+    insertion: list[str] = []
+    for key, rendered in additions:
+        if key in existing_keys:
+            continue
+        insertion.append(f"  - {rendered}\n")
+    if not insertion:
+        return []
+    insert_at = end
+    while insert_at > start and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    new_lines = lines[:insert_at] + insertion + lines[insert_at:]
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("".join(new_lines))
+    return [rel]
 
 
 def _reconcile_pnpm_lock_final_sync(
@@ -13503,7 +14881,19 @@ def _reconcile_fork_release_divergence(
     baseline = baseline or fork_manifest_upstream_sha(fork_root) \
         or engine_baseline_sha(fork_root)
     fixed, collided = [], []
-    for rel in _walk_files(dst):
+    rels = _walk_files(dst)
+    # ``pnpm-lock.yaml`` processing runs ``_sync_lockfile_importers_to_manifests``
+    # which rebuilds the lock's ``overrides`` section from ``pnpm-workspace.yaml``
+    # and checks the fork's pinned overrides are present.  Replay
+    # ``pnpm-workspace.yaml`` first (it is fork-preferred) so those pins are in
+    # place before the lock's resolution reads them; otherwise a lock collision
+    # with upstream workspace churn can fail closed on pins that would have
+    # merged in had the workspace file been processed first.
+    pnpm_workspace_rel = "pnpm-workspace.yaml"
+    if _PNPM_LOCK_FILENAME in rels and pnpm_workspace_rel in rels:
+        rels.remove(pnpm_workspace_rel)
+        rels.insert(rels.index(_PNPM_LOCK_FILENAME), pnpm_workspace_rel)
+    for rel in rels:
         if not rel.startswith(_FORK_MERGE_PREFIXES):
             continue
         if rel == _PNPM_DEPS_HASH_REL.replace(os.sep, "/"):
@@ -14715,10 +16105,6 @@ def reconcile_tree(
         result.total += 1
         if rel not in result.fixed:
             result.fixed.append(rel)
-    for rel in _reconcile_desktop_overview_link_expectation(dst):
-        result.total += 1
-        if rel not in result.fixed:
-            result.fixed.append(rel)
     for rel in _reconcile_floating_promise_sites(dst):
         result.total += 1
         result.fixed.append(rel)
@@ -14860,6 +16246,13 @@ def reconcile_tree(
     for rel in _reconcile_domains(dst):
         result.total += 1
         result.fixed.append(rel)
+    # AFTER _reconcile_domains: the domain pass turns the fixture URL into
+    # the Pages form while the escaped expectation only gains the host, so
+    # the overview expectation can only be aligned after it.
+    for rel in _reconcile_desktop_overview_link_expectation(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
     # AFTER _reconcile_domains: that stage is what turns upstream's
     # .com hosts into *.nastechresearch.github.io, so only it can make the
     # dead default endpoints visible here.  Both are idempotent -- the dead
@@ -15116,6 +16509,18 @@ def reconcile_tree(
         for rel in _reconcile_pnpm_deps_hash(dst):
             if rel not in result.fixed:
                 result.fixed.append(rel)
+    # The replay's fork-preferred hunks restore fork workflow env blocks
+    # without the handoff pin the pre-replay rules added; re-pin here, and
+    # re-apply the channel seam for the same reason (idempotent on the
+    # surfaces the replay did not touch).
+    for rel in _reconcile_handoff_env_pins_after_replay(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_channel_store_selection(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
     # One cross-plane fix after the replay: upstream changed the canary tag
     # authority the fork's R2 pruner imports.  Guarded; it raises on drift
     # instead of writing an unchecked tree.
@@ -15134,6 +16539,45 @@ def reconcile_tree(
     # LD_LIBRARY_PATH entries ride again after it (see
     # _reconcile_validate_installed_ld_paths).
     for rel in _reconcile_validate_installed_ld_paths(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    # The replay can union fork and upstream input passing for the same
+    # reusable-call input into one with: block; dedupe identical repeats
+    # before the strict YAML reader in the release tests ever sees them.
+    for rel in _reconcile_workflow_with_duplicates(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_e2e_manual_only_triggers(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_kanban_worker_argv_sorted_expectation(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_codeql_trusted_pins(dst, upstream_src, rules):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_commit_claim_trust_boundary(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_native_chromium_deferral(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_release_artifacts_download_helpers(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_channel_artifacts(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_registry_discovery_helpers(dst):
         result.total += 1
         if rel not in result.fixed:
             result.fixed.append(rel)
@@ -15161,6 +16605,14 @@ def reconcile_tree(
     # are the manifests and the workspace file (fork pins included) in
     # their final merged state, so the lock can be re-derived from them
     # no matter which merge path produced the replay's lock.
+    for rel in _reconcile_npmrc_min_release_age_exclude_brand(dst, rules or BrandingRules()):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
+    for rel in _reconcile_pnpm_minimum_release_age_exclusions(dst):
+        result.total += 1
+        if rel not in result.fixed:
+            result.fixed.append(rel)
     for rel in _reconcile_pnpm_lock_final_sync(dst, upstream_src, rules):
         result.total += 1
         result.fixed.append(rel)
@@ -16947,6 +18399,8 @@ def _reconcile_signing_gated_workflow(dst: str) -> bool:
 
 
 _LANES_DEFAULT = "DEFAULT = frozenset(lane.name for lane in LANES if lane.default)\n"
+_LANES_CANARY = 'CANARY = frozenset(NAMES) - {"upgrade", "termux"}\n'
+_LANES_CANARY_FORK = 'CANARY = frozenset(NAMES) - {"upgrade"}\n'
 _LANES_DEFAULT_MARK = "# NasTech: every lane this fork can ship is on, signing or not."
 _LANES_DEFAULT_FORK = (
     _LANES_DEFAULT_MARK + "\n"
@@ -17008,6 +18462,11 @@ def _reconcile_signing_gated_defaults(dst: str) -> bool:
     before = text
     text = _sgl_sub(text, _LANES_DEFAULT, _LANES_DEFAULT_FORK,
                     rel=_LANES_MODULE, done=_LANES_DEFAULT_MARK)
+    # Termux is on by default on this fork (see _LANES_DEFAULT_FORK), so the
+    # canary set keeps it too: upstream's opt-in exclusion would silently
+    # drop the Termux APT channel from every canary publication.
+    text = _sgl_sub(text, _LANES_CANARY, _LANES_CANARY_FORK,
+                    rel=_LANES_MODULE, done=_LANES_CANARY_FORK)
     if text != before:
         _sgl_write(dst, _LANES_MODULE, text)
     return text != before
@@ -17551,7 +19010,7 @@ _RELEASE_ENTRYPOINT_TESTS_EDITS = (
 
 
 _STABLE_RELEASE_GRAPH_TESTS = "tests/ci/test_stable_release_graph.py"
-_STABLE_RELEASE_GRAPH_TESTS_MARK = '["with"]["skip-signed"] == "true", name'
+_STABLE_RELEASE_GRAPH_TESTS_MARK = "# NasTech ships Termux by default (see lanes.DEFAULT), so only the diagnostic"
 _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
     (
         r'''    store_off = "${{ !fromJSON(needs.admit.outputs.lanes)['windows-store'] }}"
@@ -17569,7 +19028,44 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
     for name in ("candidates-win32-arm64", "candidates-win32-x64", "candidates-win32-bundle"):
         assert jobs[name]["with"]["skip-store"] == store_off, name
 ''',
+    ),    (
+        r'''    termux_jobs = {"candidates-termux", "termux-checks"}
+    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
+    policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
+                   if ("canary" in policies) != ("stable" in policies)}
+    assert {job for job in canary if canary[job] != stable_all[job]} == policy_diff | upgrade | termux_jobs
+    # Diagnostic Linux runs on canaries even though a default stable claim leaves it out, while
+    # Termux remains opt-in via --with termux.
+    assert {job for job, runs in canary.items() if not runs} == (
+        {"publish-bundles", "publish-commit"} | upgrade | termux_jobs
+    )
+    for linux_job in ("candidates-linux-x64", "candidates-linux-arm64"):
+        assert canary[linux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[linux_job], linux_job
+    canary_with_termux = lane_set.jobs_to_run(lane_set.select(policy="canary", with_=["termux"]), "canary")
+    for termux_job in termux_jobs:
+        assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job
+        assert canary_with_termux[termux_job], termux_job
+''',
+        r'''    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
+    policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
+                   if ("canary" in policies) != ("stable" in policies)}
+    assert {job for job in canary if canary[job] != stable_all[job]} == policy_diff | upgrade
+    # Every other build and test job runs: Termux and diagnostic Linux included, which a default claim
+    # leaves out, and install-e2e, which updates released stable tags to the canary commit.
+    assert {job for job, runs in canary.items() if not runs} == {"publish-bundles", "publish-commit"} | upgrade
+    # NasTech ships Termux by default (see lanes.DEFAULT), so only the diagnostic
+    # Linux lanes are opted out of a default stable claim.
+    for opted_out in ("candidates-linux-x64", "candidates-linux-arm64"):
+        assert canary[opted_out] and not lane_set.jobs_to_run(lane_set.DEFAULT)[opted_out], opted_out
+''',
     ),
+    (
+        r'''    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade", "termux"}
+''',
+        r'''    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade"}
+''',
+    ),
+
 )
 
 _RELEASE_ENTRYPOINT = "scripts/releases/entrypoint.py"
@@ -17582,7 +19078,228 @@ _STABLE_RELEASE_TESTS_MARK = "DESKTOP_SIGNED = frozenset("
 _RELEASE_ENTRYPOINT_TESTS = "tests/scripts/test_release_entrypoint.py"
 _RELEASE_ENTRYPOINT_TESTS_MARK = 'assert "Not tested: smoke, upgrade" in text'
 
+# Upstream retired builds-table with the direct-tag publishers; this fork
+# still renders its builds page from that job, so it stays off the retired list.
+_TAG_ADMISSION_TESTS = "tests/ci/test_desktop_release_tag_admission.py"
+_TAG_ADMISSION_TESTS_MARK = '"builds-pending"):'
+_TAG_ADMISSION_TESTS_EDITS = (
+    (
+        '    for retired in ("publish-win32-updater", "publish-darwin-updater", "publish-canary",\n'
+        '                    "builds-pending", "builds-table"):\n',
+        '    for retired in ("publish-win32-updater", "publish-darwin-updater", "publish-canary",\n'
+        '                    "builds-pending"):\n',
+    ),
+)
+
+_APPROVALS_SUGGEST_TESTS = "tests/nastech_cli/test_approvals_suggest.py"
+_APPROVALS_SUGGEST_TESTS_MARK = '"nas" + "tech config set approvals.mode off"'
+_DOWNLOAD_SURFACE_TESTS = "tests/scripts/test_stable_download_surface.py"
+_DOWNLOAD_SURFACE_TESTS_MARK = 'handoff.stage(attempt, commit, "termux", built, [deb_name, "metadata-termux-aarch64.json", "apt/**/*"])'
+_DOWNLOAD_SURFACE_TESTS_EDITS = (
+    (
+        '    handoff.stage(attempt, commit, "windows-universal", built, ["*.msixbundle"])\n'
+        '\n'
+        '    fetched = tmp_path / f"fetched-{version}-{attempt_num}"\n'
+        '    handoff.fetch(\n'
+        '        attempt,\n'
+        '        commit,\n'
+        '        ["win32-x64", "win32-arm64", "darwin-arm64", "windows-universal"],\n'
+        '        fetched,\n'
+        '        ["metadata-*.json", "*.msixbundle"],\n'
+        '    )\n',
+        '    handoff.stage(attempt, commit, "windows-universal", built, ["*.msixbundle"])\n'
+        '\n'
+        '    deb_name = "deb/product.deb"\n'
+        '    deb_path = built / deb_name\n'
+        '    deb_path.parent.mkdir(parents=True, exist_ok=True)\n'
+        '    deb_path.write_bytes(f"deb {version}".encode())\n'
+        '    (built / "metadata-termux-aarch64.json").write_text(\n'
+        '        json.dumps({\n'
+        '            "platform": "termux", "arch": "aarch64", "tag": tag, "commit": commit,\n'
+        '            "identity": "Product", "version": f"{version}-1", "filename": deb_name,\n'
+        '        }),\n'
+        '        encoding="utf-8",\n'
+        '    )\n'
+        '    for apt_name in ("pool/package.deb", "dists/nastech-stable/InRelease", "dists/nastech-stable/Release"):\n'
+        '        apt_path = built / "apt" / apt_name\n'
+        '        apt_path.parent.mkdir(parents=True, exist_ok=True)\n'
+        '        apt_path.write_bytes(f"index fixture: {apt_name}".encode())\n'
+        '    handoff.stage(attempt, commit, "termux", built, [deb_name, "metadata-termux-aarch64.json", "apt/**/*"])\n'
+        '\n'
+        '    fetched = tmp_path / f"fetched-{version}-{attempt_num}"\n'
+        '    handoff.fetch(\n'
+        '        attempt,\n'
+        '        commit,\n'
+        '        ["win32-x64", "win32-arm64", "darwin-arm64", "termux", "windows-universal"],\n'
+        '        fetched,\n'
+        '        ["metadata-*.json", "*.msixbundle"],\n'
+        '    )\n',
+    ),    (
+        '    (built / f"Store-{bundle_name}").write_bytes(b"store bundle fixture")\n    handoff.stage(attempt, commit, "windows-universal", built, ["*.msixbundle"])\n',
+        '    (built / f"Store-{bundle_name}").write_bytes(b"store bundle fixture")\n    universal_includes = ["*.msixbundle"] if "windows-store" in lane_set.DEFAULT else [bundle_name]\n    handoff.stage(attempt, commit, "windows-universal", built, universal_includes)\n',
+    ),
+
+)
+
+_APPROVALS_SUGGEST_TESTS_EDITS = (
+    (
+        '        "her" + "mes config set approvals.mode off",\n'
+        '        "her" + "mes gateway re" + "start",\n'
+        '        "her" + "mes up" + "date --yes",\n'
+        '        "systemctl --user re" + "start her" + "mes-gateway",\n',
+        '        "nas" + "tech config set approvals.mode off",\n'
+        '        "nas" + "tech gateway re" + "start",\n'
+        '        "nas" + "tech up" + "date --yes",\n'
+        '        "systemctl --user re" + "start nas" + "tech-gateway",\n',
+    ),
+)
+
+_AUTOUPDATE_PROMOTION_TESTS = "tests/scripts/test_windows_autoupdate_promotion.py"
+_AUTOUPDATE_PROMOTION_TESTS_MARK = 'handoff.stage(archive, commit, "termux", built, [deb_name, "metadata-termux-aarch64.json", "apt/**/*"])'
+_AUTOUPDATE_PROMOTION_TESTS_EDITS = (
+    (
+        '    handoff.stage(archive, commit, "windows-universal", built, ["*.msixbundle", msix_autoupdate.VERDICT_NAME])',
+        '    lanes = lane_set.DEFAULT if channel == "stable" else ("windows", "macos-arm64")\n    universal_includes = (\n        ["*.msixbundle", msix_autoupdate.VERDICT_NAME]\n        if "windows-store" in lanes\n        else [universal_name]\n        + [f"NastechBundled-{version}-win-{arch}.msixbundle" for arch in ("x64", "arm64")]\n        + [msix_autoupdate.VERDICT_NAME]\n    )\n    handoff.stage(archive, commit, "windows-universal", built, universal_includes)',
+    ),
+    (
+        '    verdict = msix_autoupdate.record(built)\n    assert verdict is not None\n',
+        '    verdict = msix_autoupdate.record(built)\n    assert verdict is not None\n\n    deb_name = "deb/product.deb"\n    deb_path = built / deb_name\n    deb_path.parent.mkdir(parents=True, exist_ok=True)\n    deb_path.write_bytes(f"deb {archive}".encode())\n    (built / "metadata-termux-aarch64.json").write_text(\n        json.dumps({\n            "platform": "termux", "arch": "aarch64", "tag": tag, "commit": commit,\n            "identity": "Product", "version": f"{version}-1", "filename": deb_name,\n        }),\n        encoding="utf-8",\n    )\n    for apt_name in ("pool/package.deb", "dists/nastech-stable/InRelease", "dists/nastech-stable/Release"):\n        apt_path = built / "apt" / apt_name\n        apt_path.parent.mkdir(parents=True, exist_ok=True)\n        apt_path.write_bytes(f"index fixture: {apt_name}".encode())\n    handoff.stage(archive, commit, "termux", built, [deb_name, "metadata-termux-aarch64.json", "apt/**/*"])\n',
+    ),
+    (
+        '        ["win32-x64", "win32-arm64", "darwin-arm64", "windows-universal"],',
+        '        ["win32-x64", "win32-arm64", "darwin-arm64", "termux", "windows-universal"],',
+    ),
+)
+
+_AUTOUPDATE_INSPECTION_TESTS = "tests/scripts/test_windows_autoupdate_inspection.py"
+_AUTOUPDATE_INSPECTION_TESTS_MARK = 'fixture_lanes = lane_set.DEFAULT | {"windows-store"}'
+_AUTOUPDATE_INSPECTION_TESTS_EDITS = (
+    (
+        '    _stage_windows_handoff(built, "arm64")\n    staged, _ = _stage_universal_with_the_workflow_step(tmp_path, r2_server, base, tag="v1.2.3", archive=ATTEMPT)',
+        '    _stage_windows_handoff(built, "arm64")\n    from scripts.releases import handoff\n\n    deb_path = built / "deb" / "product.deb"\n    deb_path.parent.mkdir(parents=True, exist_ok=True)\n    deb_path.write_bytes(b"deb fixture")\n    (built / "metadata-termux-aarch64.json").write_text(\n        json.dumps({\n            "platform": "termux", "arch": "aarch64", "tag": "v1.2.3", "commit": RECEIPT_COMMIT,\n            "identity": "Product", "version": "1.2.3-1", "filename": "deb/product.deb",\n        }),\n        encoding="utf-8",\n    )\n    handoff.stage(ATTEMPT, RECEIPT_COMMIT, "termux", built,\n                  ["deb/product.deb", "metadata-termux-aarch64.json"])\n    staged, _ = _stage_universal_with_the_workflow_step(tmp_path, r2_server, base, tag="v1.2.3", archive=ATTEMPT)',
+    ),
+    (
+        '    monkeypatch.setattr(stable, "stable_context", _fake_stable_context(lanes=lane_set.DEFAULT))\n    stable.main(["candidate-manifest"],\n                {**_receipt_env(tmp_path, base), "RELEASE_NEEDS": json.dumps(_calls(lane_set.DEFAULT))})',
+        '    fixture_lanes = lane_set.DEFAULT | {"windows-store"}\n    monkeypatch.setattr(stable, "stable_context", _fake_stable_context(lanes=fixture_lanes))\n    stable.main(["candidate-manifest"],\n                {**_receipt_env(tmp_path, base), "RELEASE_NEEDS": json.dumps(_calls(fixture_lanes))})',
+    ),
+)
+
+_RELEASE_CHANNELS_NATIVE_TESTS = "tests/scripts/test_release_channels.py"
+_RELEASE_CHANNELS_NATIVE_TESTS_MARK = 'def _stage_accepted_native('
+_RELEASE_CHANNELS_NATIVE_TESTS_EDITS = (
+    (
+        'def termux_only(candidate: dict) -> dict:',
+        'def _stage_accepted_native(tmp_path, objects, identity, tag, commit, version, windows_version, feed):\n    """Stage the receipt-bound native handoffs of one release under releases/tag/<tag>/, as its\n    candidate jobs do, and return the accepted packages (the candidate manifest\'s rows)."""\n    from scripts.releases import desktop_targets\n    from scripts.releases.handoff import receipt_name\n    from nastech_cli.release_channels import canonical_json\n    import zipfile\n\n    prefix = f"releases/tag/{tag}/"\n    for platform, arch in desktop_targets.TARGETS:\n        native = "macos" if platform == "darwin" else "windows"\n        metadata = {"platform": native, "arch": arch, "tag": tag, "commit": commit,\n                    "version": version if platform == "darwin" else windows_version,\n                    "identity": identity["appId" if platform == "darwin" else "msixAppIdWithOrg"]}\n        files = {}\n        if platform == "darwin":\n            metadata["teamId"] = "ABCDEFGHIJ"\n            for suffix in ("zip", "dmg", "zip.blockmap", "dmg.blockmap"):\n                name = f"{identity[\'artifactNamePascal\']}-{version}-mac-{arch}.{suffix}"\n                files[name] = (name + " fixture bytes").encode()\n            metadata["filename"] = f"{identity[\'artifactNamePascal\']}-{version}-mac-{arch}.zip"\n            leg = {"version": version, "files": [\n                {"url": name, "size": len(files[name]),\n                 "sha512": base64.b64encode(hashlib.sha512(files[name]).digest()).decode("ascii")}\n                for name in (f"{identity[\'artifactNamePascal\']}-{version}-mac-{arch}.{ext}" for ext in ("zip", "dmg"))]}\n            files[f"{arch}-{feed}-mac.yml"] = canonical_json(leg)\n        else:\n            metadata.update(publisher="CN=Fixture", applicationId=identity["appNamePascal"],\n                            executableVersion=windows_version)\n            files[f"{identity[\'artifactNamePascal\']}-{version}-win-{arch}.msix"] = b"fixture msix"\n        files[f"metadata-{native}-{arch}.json"] = canonical_json(metadata)\n        rows = []\n        for name, body in files.items():\n            objects[prefix + name] = body\n            rows.append({"path": name, "size": len(body), "sha256": hashlib.sha256(body).hexdigest()})\n        receipt = {"schema": 1, "tag": tag, "commit": commit, "name": f"{platform}-{arch}", "files": rows}\n        objects[prefix + receipt_name(receipt["name"])] = canonical_json(receipt)\n    bundle_name = f"{identity[\'artifactNamePascal\']}-{windows_version}-win.msixbundle"\n    with zipfile.ZipFile(tmp_path / bundle_name, "w") as archive:\n        archive.writestr("AppxMetadata/AppxBundleManifest.xml", f\'<Bundle><Identity Name="{identity["msixAppIdWithOrg"]}" Publisher="CN=Fixture" Version="{windows_version}"/><Packages><Package Type="application" Architecture="arm64"/><Package Type="application" Architecture="x64"/></Packages></Bundle>\')\n    body = (tmp_path / bundle_name).read_bytes()\n    objects[prefix + bundle_name] = body\n    receipt = {"schema": 1, "tag": tag, "commit": commit, "name": "windows-universal",\n               "files": [{"path": bundle_name, "size": len(body), "sha256": hashlib.sha256(body).hexdigest()}]}\n    objects[prefix + receipt_name(receipt["name"])] = canonical_json(receipt)\n\n\ndef termux_only(candidate: dict) -> dict:',
+    ),
+)
+
+_RELEASE_R2_TESTS = "tests/scripts/test_release_r2.py"
+_RELEASE_R2_TESTS_MARK = 'def _handle_copy(self, key: str) -> None:'
+_RELEASE_R2_TESTS_EDITS = (
+    (
+        'import os\n',
+        'import os\nimport re\n',
+    ),
+    (
+        'import pytest\n',
+        'import pytest\nfrom defusedxml import ElementTree as SafeET\n',
+    ),
+    (
+        'class _R2StubHandler(BaseHTTPRequestHandler):\n    """Minimal R2-shaped backend: in-memory objects, records requests."""\n\n    server_version = "r2-stub/1"\n\n    def log_message(self, *args):  # keep test output clean\n        pass\n\n    def _key(self):\n        from urllib.parse import unquote, urlsplit\n\n        path = unquote(urlsplit(self.path).path)\n        return path.split("/", 2)[2] if path.count("/") >= 2 else path.lstrip("/")\n\n    def do_GET(self):\n        store = self.server.store  # type: ignore[attr-defined]\n        self.server.requests.append(("GET", self.path, dict(self.headers)))  # type: ignore[attr-defined]\n        if "list-type=2" in self.path:\n            body = self.server.listing_xml(parse_qs(urlsplit(self.path).query))  # type: ignore[attr-defined]\n            self._send(200, body, {"content-type": "application/xml"})\n            return\n        key = self._key()\n        if key in store:\n            body, etag = store[key]\n            headers = {"etag": etag}\n            if self.headers.get("Range"):\n                headers["content-range"] = f"bytes 0-0/{len(body)}"\n                self._send(206, body[:1], headers)\n                return\n            self._send(200, body, headers)\n        else:\n            self._send(404, b"NoSuchKey")\n\n    def do_HEAD(self):\n        self.server.requests.append(("HEAD", self.path, dict(self.headers)))  # type: ignore[attr-defined]\n        key = self._key()\n        if key in self.server.store:  # type: ignore[attr-defined]\n            body, _ = self.server.store[key]  # type: ignore[attr-defined]\n            self.send_response(200)\n            self.send_header("Content-Length", str(len(body)))\n            self.send_header("ETag", \'"abc"\')\n            self.end_headers()\n        else:\n            self.send_response(404)\n            self.send_header("Content-Length", "0")\n            self.end_headers()\n\n    def do_PUT(self):\n        server = self.server  # type: ignore[attr-defined]\n        server.requests.append(("PUT", self.path, dict(self.headers)))\n        length = int(self.headers.get("Content-Length", "0"))\n        data = self.rfile.read(length) if length else b""\n        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":\n            data = self._read_chunked()\n        key = self._key()\n        query = parse_qs(urlsplit(self.path).query)\n        if key == getattr(server, \'fail_put\', None):\n            return self._send(400, b\'Interrupted upload\')\n        if "partNumber" in query:\n            state = server.multipart\n            assert query["uploadId"] == ["a+/="]\n            assert self.headers["x-amz-content-sha256"] == hashlib.sha256(data).hexdigest()\n            number = int(query["partNumber"][0])\n            state.attempts[number] = state.attempts.get(number, 0) + 1\n            if state.failure == "part":\n                return self._send(400, b"InvalidRequest")\n            if number == 2 and state.attempts[number] == 1:\n                return self._send(503, b"")\n            etag = \'"\' + hashlib.md5(data).hexdigest() + \'"\'\n            state.parts[number] = (data, etag)\n            return self._send(200, b"", {"ETag": etag})\n        if self.headers.get("If-None-Match") == "*" and key in server.store:\n            self._send(412, b"Precondition Failed")\n            return\n        if self.headers.get(\'If-Match\') and key == getattr(server, \'race_key\', None):\n            server.store[key] = (server.store[key][0], \'"raced"\')\n        if self.headers.get("If-Match") and self.headers["If-Match"] != server.store.get(key, (b"", None))[1]:\n            self._send(412, b"Precondition Failed")\n            return\n        server.store[key] = (data, self.headers.get("If-Match", \'"new"\'))\n        if key == getattr(server, \'corrupt_put\', None):\n            # Keep HEAD size verification valid; only the readback content lies.\n            server.store[key] = (b\'x\' * len(data), \'"corrupt"\')\n        self._send(200, b"")\n\n    def do_POST(self):\n        server, state = self.server, self.server.multipart\n        server.requests.append(("POST", self.path, dict(self.headers)))\n        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)\n        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))\n        assert self.headers["x-amz-content-sha256"] == hashlib.sha256(body).hexdigest()\n        key = self._key()\n        if "uploads" in query:\n            state.created += 1\n            state.parts = {}\n            if state.reject_existing and key in server.store:\n                return self._send(412, b"")\n            return self._send(200, b\'<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><UploadId>a+/=</UploadId></InitiateMultipartUploadResult>\')\n        assert query["uploadId"] == ["a+/="]\n        state.completed += 1\n        if state.failure == "complete" or (state.failure == "transient" and state.completed == 1):\n            code = "InvalidPart" if state.failure == "complete" else "InternalError"\n            return self._send(200, f"<Error><Code>{code}</Code></Error>")\n        if state.failure == "disconnect" and state.completed == 1:\n            self.close_connection = True\n            return\n        if self.headers.get("If-None-Match") == "*" and key in server.store:\n            return self._send(412, b"")\n        parts = ET.fromstring(body).findall("{*}Part")\n        numbers = [int(part.findtext("{*}PartNumber", "0")) for part in parts]\n        assert numbers == sorted(state.parts)\n        assert [part.findtext("{*}ETag") for part in parts] == [state.parts[n][1] for n in numbers]\n        server.store[key] = (b"".join(state.parts[n][0] for n in numbers), \'"multipart"\')\n        if state.failure == "lost-response" and state.completed == 1:\n            self.close_connection = True\n            return\n        self._send(200, b\'<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>done</ETag></CompleteMultipartUploadResult>\')\n\n    def do_DELETE(self):\n        server = self.server  # type: ignore[attr-defined]\n        server.requests.append(("DELETE", self.path, dict(self.headers)))\n        if "uploadId=" in self.path:\n            server.multipart.aborted += 1\n            return self._send(204, b"")\n        key = self._key()\n        server.store.pop(key, None)\n        self._send(204, b"")\n\n    def _read_chunked(self):\n        data = b""\n        while True:\n            size_line = self.rfile.readline().strip()\n            size = int(size_line.split(b";")[0], 16)\n            if size == 0:\n                self.rfile.readline()\n                return data\n            data += self.rfile.read(size)\n            self.rfile.readline()\n\n    def _send(self, status, body, headers=None):\n        if isinstance(body, str):\n            body = body.encode("utf-8")\n        self.send_response(status)\n        self.send_header("Content-Length", str(len(body)))\n        for k, v in (headers or {}).items():\n            self.send_header(k.title(), v)\n        self.end_headers()\n        self.wfile.write(body)\n\n\n@pytest.fixture\ndef r2_server(monkeypatch):\n    server = ThreadingHTTPServer(("127.0.0.1", 0), _R2StubHandler)\n    server.store = {}\n    server.requests = []\n    server.page_size = 1000\n    server.last_modified = {}\n    server.multipart = SimpleNamespace(parts={}, attempts={}, failure=None, created=0,\n                                       completed=0, aborted=0, reject_existing=False)\n\n    def listing_xml(query):\n        keys = sorted(key for key in server.store if key.startswith(query.get(\'prefix\', [\'\'])[0]))\n        token = query.get(\'continuation-token\', [\'0\'])[0]\n        start = int(token.removeprefix(\'page+/=\'))\n        end = start + server.page_size\n        truncated = end < len(keys)\n        parts = [f"<ListBucketResult><IsTruncated>{str(truncated).lower()}</IsTruncated>"]\n        for key in keys[start:end]:\n            lm = server.last_modified.get(key, \'2026-08-01T00:00:00Z\')\n            modified = f\'<LastModified>{lm}</LastModified>\' if lm is not None else \'\'\n            parts.append(f\'<Contents><Key>{html.escape(key)}</Key>{modified}</Contents>\')\n        if truncated:\n            parts.append(f\'<NextContinuationToken>page+/={end}</NextContinuationToken>\')\n        parts.append("</ListBucketResult>")\n        return "".join(parts)\n\n    server.listing_xml = listing_xml  # type: ignore[attr-defined]\n    thread = threading.Thread(target=server.serve_forever, daemon=True)\n    thread.start()\n    # Point the transport at the loopback endpoint.\n    monkeypatch.setenv("CLOUDFLARE_R2_ACCOUNT_ID", "loopback")\n    monkeypatch.setattr(r2, "s3_endpoint", lambda _account: f"http://127.0.0.1:{server.server_port}")\n    monkeypatch.setenv("CLOUDFLARE_R2_ACCESS_KEY_ID", AKID)\n    monkeypatch.setenv("CLOUDFLARE_R2_SECRET_ACCESS_KEY", SECRET)\n    monkeypatch.setenv("CLOUDFLARE_R2_BUCKET", "nastech-releases")\n    yield server\n    server.shutdown()\n    server.server_close()\n    thread.join(timeout=5)\n\n\n',
+        'class _R2StubHandler(BaseHTTPRequestHandler):\n    """Minimal R2-shaped backend: in-memory objects, records requests."""\n\n    server_version = "r2-stub/1"\n\n    def log_message(self, *args):  # keep test output clean\n        pass\n\n    def _key(self):\n        from urllib.parse import unquote, urlsplit\n\n        path = unquote(urlsplit(self.path).path)\n        return path.split("/", 2)[2] if path.count("/") >= 2 else path.lstrip("/")\n\n    def _stored_metadata(self) -> dict[str, str]:\n        out = {}\n        for name in ("Content-Type", "Cache-Control", "Content-Disposition"):\n            value = self.headers.get(name)\n            if value is not None:\n                out[name] = value\n        for name, value in self.headers.items():\n            if name.lower().startswith("x-amz-meta-"):\n                out[name.lower()] = value\n        return out\n\n    def do_GET(self):\n        store = self.server.store  # type: ignore[attr-defined]\n        self.server.requests.append(("GET", self.path, dict(self.headers)))  # type: ignore[attr-defined]\n        if "list-type=2" in self.path:\n            body = self.server.listing_xml(parse_qs(urlsplit(self.path).query))  # type: ignore[attr-defined]\n            self._send(200, body, {"content-type": "application/xml"})\n            return\n        key = self._key()\n        if key in store:\n            body, etag = store[key]\n            headers = {**self.server.metadata.get(key, {}), "etag": etag}  # type: ignore[attr-defined]\n            if range_header := self.headers.get("Range"):\n                match = re.fullmatch(r"bytes=(\\d+)-(\\d+)", range_header.strip())\n                if match:\n                    start, end = int(match.group(1)), int(match.group(2))\n                    end = min(end, len(body) - 1)\n                    headers["content-range"] = f"bytes {start}-{end}/{len(body)}"\n                    self._send(206, body[start:end + 1], headers)\n                    return\n                headers["content-range"] = f"bytes 0-0/{len(body)}"\n                self._send(206, body[:1], headers)\n                return\n            self._send(200, body, headers)\n        else:\n            self._send(404, b"NoSuchKey")\n\n    def do_HEAD(self):\n        self.server.requests.append(("HEAD", self.path, dict(self.headers)))  # type: ignore[attr-defined]\n        key = self._key()\n        if key in self.server.store:  # type: ignore[attr-defined]\n            body, etag = self.server.store[key]  # type: ignore[attr-defined]\n            self.send_response(200)\n            self.send_header("Content-Length", str(len(body)))\n            self.send_header("ETag", etag or \'"abc"\')\n            for name, value in self.server.metadata.get(key, {}).items():  # type: ignore[attr-defined]\n                self.send_header(name, value)\n            self.end_headers()\n        else:\n            self.send_response(404)\n            self.send_header("Content-Length", "0")\n            self.end_headers()\n\n    def _handle_copy(self, key: str) -> None:\n        from urllib.parse import unquote\n\n        server = self.server  # type: ignore[attr-defined]\n        copy_source = self.headers["x-amz-copy-source"]\n        if not copy_source.startswith("/"):\n            return self._send(400, b"<Error><Code>InvalidArgument</Code></Error>")\n        parts = unquote(copy_source).split("/", 2)\n        dest_bucket = unquote(urlsplit(self.path).path).split("/", 2)[1]\n        if len(parts) < 3 or parts[1] != dest_bucket:\n            return self._send(404, b"<Error><Code>NoSuchBucket</Code></Error>")\n        src_key = parts[2]\n        if src_key not in server.store:\n            return self._send(404, b"<Error><Code>NoSuchKey</Code></Error>")\n        src_body, src_etag = server.store[src_key]\n        if self.headers.get("x-amz-copy-source-if-match") and self.headers["x-amz-copy-source-if-match"] != src_etag:\n            return self._send(412, b"<Error><Code>PreconditionFailed</Code></Error>")\n        server.copy_attempts += 1\n        if server.copy_failure == "unavailable":\n            return self._send(503, b"<Error><Code>ServiceUnavailable</Code></Error>")\n        if server.copy_failure == "dropped" and server.copy_attempts == 1:\n            self.close_connection = True\n            return None\n        if server.copy_failure == "denied" or (server.copy_failure == "transient" and server.copy_attempts == 1):\n            code = "AccessDenied" if server.copy_failure == "denied" else "InternalError"\n            return self._send(200, f"<Error><Code>{code}</Code></Error>")\n        etag = f\'"{hashlib.md5(src_body, usedforsecurity=False).hexdigest()}"\'\n        server.store[key] = (src_body, etag)\n        directive = (self.headers.get("x-amz-metadata-directive") or "COPY").upper()\n        if directive == "REPLACE":\n            server.metadata[key] = self._stored_metadata()\n        else:\n            server.metadata[key] = dict(server.metadata.get(src_key, {}))\n        if key == getattr(server, "corrupt_put", None):\n            server.store[key] = (src_body + b"!", \'"corrupt"\')\n        self._send(\n            200,\n            f\'<CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>{etag}</ETag></CopyObjectResult>\',\n            {"content-type": "application/xml"},\n        )\n\n    def do_PUT(self):\n        server = self.server  # type: ignore[attr-defined]\n        server.requests.append(("PUT", self.path, dict(self.headers)))\n        length = int(self.headers.get("Content-Length", "0"))\n        data = self.rfile.read(length) if length else b""\n        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":\n            data = self._read_chunked()\n        key = self._key()\n        query = parse_qs(urlsplit(self.path).query)\n        if key == getattr(server, \'fail_put\', None):\n            return self._send(400, b\'Interrupted upload\')\n        if "x-amz-copy-source" in self.headers:\n            return self._handle_copy(key)\n        if "partNumber" in query:\n            state = server.multipart\n            assert query["uploadId"] == ["a+/="]\n            assert self.headers["x-amz-content-sha256"] == hashlib.sha256(data).hexdigest()\n            number = int(query["partNumber"][0])\n            state.attempts[number] = state.attempts.get(number, 0) + 1\n            if state.failure == "part":\n                return self._send(400, b"InvalidRequest")\n            if number == 2 and state.attempts[number] == 1:\n                return self._send(503, b"")\n            etag = \'"\' + hashlib.md5(data, usedforsecurity=False).hexdigest() + \'"\'\n            state.parts[number] = (data, etag)\n            return self._send(200, b"", {"ETag": etag})\n        if self.headers.get("If-None-Match") == "*" and key in server.store:\n            self._send(412, b"Precondition Failed")\n            return\n        if self.headers.get(\'If-Match\') and key == getattr(server, \'race_key\', None):\n            server.store[key] = (server.store[key][0], \'"raced"\')\n        if self.headers.get("If-Match") and self.headers["If-Match"] != server.store.get(key, (b"", None))[1]:\n            self._send(412, b"Precondition Failed")\n            return\n        server.store[key] = (data, self.headers.get("If-Match", \'"new"\'))\n        server.metadata[key] = self._stored_metadata()\n        if key == getattr(server, \'corrupt_put\', None):\n            # Keep HEAD size verification valid; only the readback content lies.\n            server.store[key] = (b\'x\' * len(data), \'"corrupt"\')\n        self._send(200, b"")\n\n    def do_POST(self):\n        server, state = self.server, self.server.multipart\n        server.requests.append(("POST", self.path, dict(self.headers)))\n        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)\n        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))\n        assert self.headers["x-amz-content-sha256"] == hashlib.sha256(body).hexdigest()\n        key = self._key()\n        if "uploads" in query:\n            state.created += 1\n            state.parts = {}\n            if state.reject_existing and key in server.store:\n                return self._send(412, b"")\n            return self._send(200, b\'<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><UploadId>a+/=</UploadId></InitiateMultipartUploadResult>\')\n        assert query["uploadId"] == ["a+/="]\n        state.completed += 1\n        if state.failure == "complete" or (state.failure == "transient" and state.completed == 1):\n            code = "InvalidPart" if state.failure == "complete" else "InternalError"\n            return self._send(200, f"<Error><Code>{code}</Code></Error>")\n        if state.failure == "disconnect" and state.completed == 1:\n            self.close_connection = True\n            return\n        if self.headers.get("If-None-Match") == "*" and key in server.store:\n            return self._send(412, b"")\n        parts = SafeET.fromstring(body).findall("{*}Part")\n        numbers = [int(part.findtext("{*}PartNumber", "0")) for part in parts]\n        assert numbers == sorted(state.parts)\n        assert [part.findtext("{*}ETag") for part in parts] == [state.parts[n][1] for n in numbers]\n        server.store[key] = (b"".join(state.parts[n][0] for n in numbers), \'"multipart"\')\n        if state.failure == "lost-response" and state.completed == 1:\n            self.close_connection = True\n            return\n        self._send(200, b\'<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>done</ETag></CompleteMultipartUploadResult>\')\n\n    def do_DELETE(self):\n        server = self.server  # type: ignore[attr-defined]\n        server.requests.append(("DELETE", self.path, dict(self.headers)))\n        if "uploadId=" in self.path:\n            server.multipart.aborted += 1\n            return self._send(204, b"")\n        key = self._key()\n        server.store.pop(key, None)\n        self._send(204, b"")\n\n    def _read_chunked(self):\n        data = b""\n        while True:\n            size_line = self.rfile.readline().strip()\n            size = int(size_line.split(b";")[0], 16)\n            if size == 0:\n                self.rfile.readline()\n                return data\n            data += self.rfile.read(size)\n            self.rfile.readline()\n\n    def _send(self, status, body, headers=None):\n        if isinstance(body, str):\n            body = body.encode("utf-8")\n        self.send_response(status)\n        self.send_header("Content-Length", str(len(body)))\n        for k, v in (headers or {}).items():\n            self.send_header(k.title(), v)\n        self.end_headers()\n        self.wfile.write(body)\n\n\n@pytest.fixture\ndef r2_server(monkeypatch):\n    server = ThreadingHTTPServer(("127.0.0.1", 0), _R2StubHandler)\n    server.store = {}\n    server.metadata = {}\n    server.requests = []\n    server.page_size = 1000\n    server.last_modified = {}\n    server.copy_failure = None\n    server.copy_attempts = 0\n    server.multipart = SimpleNamespace(parts={}, attempts={}, failure=None, created=0,\n                                       completed=0, aborted=0, reject_existing=False)\n\n    def listing_xml(query):\n        keys = sorted(key for key in server.store if key.startswith(query.get(\'prefix\', [\'\'])[0]))\n        token = query.get(\'continuation-token\', [\'0\'])[0]\n        start = int(token.removeprefix(\'page+/=\'))\n        end = start + server.page_size\n        truncated = end < len(keys)\n        parts = [f"<ListBucketResult><IsTruncated>{str(truncated).lower()}</IsTruncated>"]\n        for key in keys[start:end]:\n            lm = server.last_modified.get(key, \'2026-08-01T00:00:00Z\')\n            modified = f\'<LastModified>{lm}</LastModified>\' if lm is not None else \'\'\n            parts.append(f\'<Contents><Key>{html.escape(key)}</Key>{modified}</Contents>\')\n        if truncated:\n            parts.append(f\'<NextContinuationToken>page+/={end}</NextContinuationToken>\')\n        parts.append("</ListBucketResult>")\n        return "".join(parts)\n\n    server.listing_xml = listing_xml  # type: ignore[attr-defined]\n    thread = threading.Thread(target=server.serve_forever, daemon=True)\n    thread.start()\n    # Point the transport at the loopback endpoint.\n    monkeypatch.setenv("CLOUDFLARE_R2_ACCOUNT_ID", "loopback")\n    monkeypatch.setattr(r2, "s3_endpoint", lambda _account: f"http://127.0.0.1:{server.server_port}")\n    monkeypatch.setenv("CLOUDFLARE_R2_ACCESS_KEY_ID", AKID)\n    monkeypatch.setenv("CLOUDFLARE_R2_SECRET_ACCESS_KEY", SECRET)\n    monkeypatch.setenv("CLOUDFLARE_R2_BUCKET", "nastech-releases")\n    yield server\n    server.shutdown()\n    server.server_close()\n    thread.join(timeout=5)\n\n\n',
+    ),
+)
+
+_HTTPS_ORIGIN_HEAD_TESTS = "tests/scripts/test_stable_release.py"
+_HTTPS_ORIGIN_HEAD_TESTS_MARK = 'def do_HEAD(self):'
+_HTTPS_ORIGIN_HEAD_TESTS_EDITS = (
+    (
+        '    class Handler(BaseHTTPRequestHandler):\n        def do_GET(self):\n',
+        '    class Handler(BaseHTTPRequestHandler):\n        def do_HEAD(self):\n            requests.append(self.path)\n            item = self.server.store.get(self.path.lstrip(\'/\'))\n            self.send_response(200 if item else 404)\n            self.send_header("Content-Length", str(len(item[0])) if item else "0")\n            self.end_headers()\n\n        def do_GET(self):\n',
+    ),
+)
+
+_RELEASE_ARTIFACTS_TESTS = "tests/scripts/test_release_artifacts.py"
+_RELEASE_ARTIFACTS_TESTS_MARK = 'macOS dmg transport fixture'
+_RELEASE_ARTIFACTS_TESTS_EDITS = (
+    (
+        "            if platform == 'macos':\n                feed = f'{arch}-stable-mac.yml'",
+        "            if platform == 'macos':\n                dmg = package.removesuffix('.zip') + '.dmg'\n                (built / dmg).write_bytes(b'macOS dmg transport fixture')\n                includes.append(dmg)\n                feed = f'{arch}-stable-mac.yml'",
+    ),
+    (
+        "    changed['files'][0]['sha256'] = 'b' * 64\n",
+        "    next(f for f in changed['files'] if f['path'].endswith('.zip'))['sha256'] = 'b' * 64\n",
+    ),
+    (
+        "    assert puts == ['/nastech-releases/' + name for name in (\n        'releases/darwin/stable/stable-mac.yml', 'releases/win32/stable/stable.appinstaller',\n        'releases/termux/stable/dists/nastech-stable/Release', 'releases/termux/stable/dists/nastech-stable/InRelease')]",
+        "    assert puts == ['/nastech-releases/' + name for name in (\n        'releases/darwin/stable/stable-mac.yml', 'releases/darwin/stable/NastechBundled-mac-arm64.dmg',\n        'releases/win32/stable/stable.appinstaller',\n        'releases/termux/stable/dists/nastech-stable/Release', 'releases/termux/stable/dists/nastech-stable/InRelease',\n        'releases/stable/index.html')]",
+    ),
+    (
+        "match='checksum mismatch'",
+        "match='digest mismatch'",
+    ),
+)
+
+_CANARY_RELEASE_PIPELINE_TESTS = "tests/scripts/test_canary_release_pipeline.py"
+_CANARY_RELEASE_PIPELINE_TESTS_MARK = 'assert jobs["candidates-termux"] and jobs["termux-checks"]'
+_CANARY_RELEASE_PIPELINE_TESTS_EDITS = (
+    (
+        '    assert not jobs["candidates-termux"] and not jobs["termux-checks"]\n',
+        '    assert jobs["candidates-termux"] and jobs["termux-checks"]\n',
+    ),
+    (
+        '    stable.require_targets_match_claim(desktop_only, lane_set.CANARY)\n',
+        '    stable.require_targets_match_claim(desktop_only, lane_set.CANARY - {"termux"})\n',
+    ),
+)
+
+_MUSL_BOOTSTRAP_TESTS = "tests/scripts/install/test_install_sh_musl_uv_bootstrap.py"
+_MUSL_BOOTSTRAP_TESTS_MARK = 'def _elf64('
+_MUSL_BOOTSTRAP_TESTS_EDITS = (
+    (
+        '"""install.sh bootstraps musl uv when the native userland is musl (#123682)."""\n\nimport json\nimport subprocess\nfrom pathlib import Path\n\nimport pytest\n\npytestmark = pytest.mark.platforms("linux")\n\nROOT = Path(__file__).resolve().parents[3]\n\n\ndef test_musl_elf_interpreter_selects_musl_uv_even_when_ldd_says_glibc():\n    # The ELF interpreter of /bin/sh decides, as in pm/store.py; a glibc ldd\n    # (musl installed as a secondary toolchain, or a gcompat shim) must not.\n    script = r"""\nsource "$1" --manifest >/dev/null\nuname() { case "$1" in -m) echo x86_64 ;; -s) echo Linux ;; esac; }\nhead() { printf \'\\177ELF\\0\\0\\0/lib/ld-musl-x86_64.so.1\\0\'; }\nldd() { echo "ldd (GNU libc) 2.39"; }\ntarget="$(uv_bootstrap_target)"\nuv_bootstrap_pin "$target"\nprintf \'%s\\n%s\\n%s\\n\' "$target" "$UV_PIN_URL" "$UV_PIN_SHA256"\n"""\n    result = subprocess.run(\n        ["bash", "-c", script, "_", str(ROOT / "scripts" / "install.sh")],\n        check=True, capture_output=True, text=True,\n    )\n    row = json.loads((ROOT / "pm" / "lock.json").read_text())["packages"]["uv"]["artifacts"]["linux-x64-musl"]\n    assert result.stdout.splitlines() == ["linux-x64-musl", row["url"], row["sha256"]]\n',
+        '"""install.sh selects the uv artifact for the native userland\'s libc (#123682)."""\n\nimport json\nimport struct\nimport subprocess\nfrom pathlib import Path\n\nimport pytest\n\npytestmark = pytest.mark.platforms("linux")\n\nROOT = Path(__file__).resolve().parents[3]\nINSTALL_SH = ROOT / "scripts" / "install.sh"\n\n\ndef _elf64(interp: str, *, interp_offset: int = 0x2E0, decoy: bytes = b"") -> bytes:\n    """Minimal ELF64 little-endian image with one PT_INTERP segment."""\n    ehsize, phentsize, phnum = 64, 56, 2\n    data = interp.encode() + b"\\x00"\n    ehdr = bytearray(64)\n    ehdr[0:4] = b"\\x7fELF"\n    ehdr[4] = 2  # ELFCLASS64\n    ehdr[5] = 1  # ELFDATA2LSB\n    struct.pack_into("<Q", ehdr, 0x20, ehsize)  # e_phoff\n    struct.pack_into("<HH", ehdr, 0x36, phentsize, phnum)\n    phdr = bytearray(phentsize * phnum)\n    struct.pack_into("<I", phdr, 0, 1)  # PT_LOAD\n    struct.pack_into("<I", phdr, phentsize, 3)  # PT_INTERP\n    struct.pack_into("<Q", phdr, phentsize + 8, interp_offset)  # p_offset\n    struct.pack_into("<Q", phdr, phentsize + 32, len(data))  # p_filesz\n    body = bytearray(bytes(ehdr) + bytes(phdr))\n    body.extend(b"\\x00" * (interp_offset - len(body)))\n    body[0x100:0x100 + len(decoy)] = decoy\n    return bytes(body + data)\n\n\ndef _target(tmp_path: Path, *probes: bytes, stubs: str = "") -> list[str]:\n    paths = []\n    for index, blob in enumerate(probes):\n        path = tmp_path / f"probe{index}"\n        path.write_bytes(blob)\n        paths.append(str(path))\n    script = r"""\nsource "$1" --manifest >/dev/null\nuname() { case "$1" in -m) echo x86_64 ;; -s) echo Linux ;; esac; }\neval "$2"\ntarget="$(uv_bootstrap_target "${@:3}")"\nuv_bootstrap_pin "$target"\nprintf \'%s\\n%s\\n%s\\n\' "$target" "$UV_PIN_URL" "$UV_PIN_SHA256"\n"""\n    result = subprocess.run(\n        ["bash", "-c", script, "_", str(INSTALL_SH), stubs, *paths],\n        check=True, capture_output=True, text=True,\n    )\n    return result.stdout.splitlines()\n\n\ndef _artifact(target: str) -> list[str]:\n    row = json.loads((ROOT / "pm" / "lock.json").read_text(encoding="utf-8-sig"))["packages"]["uv"]["artifacts"][target]\n    return [target, row["url"], row["sha256"]]\n\n\ndef test_musl_elf_interpreter_selects_musl_uv(tmp_path):\n    # The ELF interpreter of /bin/sh decides, as in pm/store.py; a glibc ldd\n    # (musl installed as a secondary toolchain, or a gcompat shim) must not.\n    stubs = \'ldd() { echo "ldd (GNU libc) 2.39"; }\'\n    assert _target(tmp_path, _elf64("/lib/ld-musl-x86_64.so.1"), stubs=stubs) == _artifact("linux-x64-musl")\n\n\ndef test_glibc_elf_wins_even_when_interp_lies_past_8k_and_file_mentions_musl(tmp_path):\n    # Fedora 44 places PT_INTERP at 0x10a000; a fixed head window misses it and\n    # the musl path embedded in the same binary must not decide the target.\n    # No ldd and a musl loader on disk (musl-libc as a cross toolchain) leave\n    # only the fallbacks, so the interpreter segment alone must say glibc.\n    blob = _elf64(\n        "/lib64/ld-linux-x86-64.so.2",\n        interp_offset=0x10A000,\n        decoy=b"/lib/ld-musl-x86_64.so.1",\n    )\n    stubs = "ldd() { return 127; }; compgen() { return 0; }"\n    assert _target(tmp_path, blob, stubs=stubs) == _artifact("linux-x64")\n',
+    ),
+)
+
+_CANARY_APT_RETENTION_TESTS = "tests/scripts/test_canary_apt_retention.py"
+_CANARY_APT_RETENTION_TESTS_MARK = "pool/{OLD}/n/{filename.replace('~', '-')}"
+_CANARY_APT_RETENTION_TESTS_EDITS = (
+    (
+        '    assert live_pool == {f"{ROOT}pool/{OLD}/h/{filename}"}',
+        '    assert live_pool == {f"{ROOT}pool/{OLD}/n/{filename.replace(\'~\', \'-\')}"}',
+    ),
+)
+
+_DESKTOP_BUILD_CACHE_TESTS = "tests/scripts/test_desktop_build_cache.py"
+_DESKTOP_BUILD_CACHE_TESTS_MARK = '"GITHUB_ACTION_PATH": str(action.parent)'
+_DESKTOP_BUILD_CACHE_TESTS_EDITS = (
+    (
+        '            env={**os.environ, **env, "GITHUB_OUTPUT": str(output), "RUNNER_OS": "Linux"},',
+        '            env={**os.environ, **env, "GITHUB_OUTPUT": str(output), "RUNNER_OS": "Linux",\n                 "GITHUB_ACTION_PATH": str(action.parent)},',
+    ),
+)
+
+_BUNDLE_NATIVE_TESTS = "tests/scripts/test_bundle_native.py"
+_BUNDLE_NATIVE_TESTS_MARK = 'def test_desktop_bundles_leave_chromium_to_the_first_use_install('
+_BUNDLE_NATIVE_TESTS_EDITS = (
+    (
+        'def test_macos_bundles_leave_chromium_to_the_first_use_install():\n    """The browser tool installs PM\'s pinned Chromium on first use. Shipping it pushed the macOS update\n    ZIP past 1 GiB, which Squirrel.Mac before Electron 44.7 crashes on while downloading."""\n    mac = native._bundle_package_names("darwin-arm64")\n    assert "chromium" not in mac\n    assert {"python", "uv"} <= set(mac)\n    for target in ("win32-x64", "win32-arm64", "linux-x64"):\n        assert "chromium" in native._bundle_package_names(target)',
+        '@pytest.mark.parametrize("target", [\n    "darwin-arm64",\n    "darwin-x64",\n    "win32-x64",\n    "win32-arm64",\n    "linux-x64",\n    "linux-arm64",\n])\ndef test_desktop_bundles_leave_chromium_to_the_first_use_install(target):\n    """Every desktop bundle leaves Chromium to browser.launcher\'s first-use install into the writable store."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)',
+    ),
+)
+
+_CODE_HEALTH_TESTS = "tests/scripts/test_code_health.py"
+_CODE_HEALTH_TESTS_MARK = 'first_party=frozenset())'
+_CODE_HEALTH_TESTS_EDITS = (
+    (
+        'Measurer(repo, resolve_ruff(repo), known_env=set())',
+        'Measurer(repo, resolve_ruff(repo), known_env=set(), first_party=frozenset())',
+    ),
+)
+
 _FORK_LANE_RELEASE = (
+    (_TAG_ADMISSION_TESTS, _TAG_ADMISSION_TESTS_MARK, _TAG_ADMISSION_TESTS_EDITS),
     (_RELEASE_ENTRYPOINT, _RELEASE_ENTRYPOINT_MARK, _RELEASE_ENTRYPOINT_EDITS),
     (_RELEASE_LANES_TESTS, _RELEASE_LANES_TESTS_MARK, _RELEASE_LANES_TESTS_EDITS),
     (_RELEASE_CHANNELS_TESTS, _RELEASE_CHANNELS_TESTS_MARK, _RELEASE_CHANNELS_TESTS_EDITS),
@@ -17591,6 +19308,35 @@ _FORK_LANE_RELEASE = (
      _RELEASE_ENTRYPOINT_TESTS_EDITS),
     (_STABLE_RELEASE_GRAPH_TESTS, _STABLE_RELEASE_GRAPH_TESTS_MARK,
      _STABLE_RELEASE_GRAPH_TESTS_EDITS),
+    (_APPROVALS_SUGGEST_TESTS, _APPROVALS_SUGGEST_TESTS_MARK,
+     _APPROVALS_SUGGEST_TESTS_EDITS),
+    (_DOWNLOAD_SURFACE_TESTS, _DOWNLOAD_SURFACE_TESTS_MARK,
+     _DOWNLOAD_SURFACE_TESTS_EDITS),
+    (_AUTOUPDATE_PROMOTION_TESTS, _AUTOUPDATE_PROMOTION_TESTS_MARK,
+     _AUTOUPDATE_PROMOTION_TESTS_EDITS),
+    (_AUTOUPDATE_INSPECTION_TESTS, _AUTOUPDATE_INSPECTION_TESTS_MARK,
+     _AUTOUPDATE_INSPECTION_TESTS_EDITS),
+    (_RELEASE_R2_TESTS, _RELEASE_R2_TESTS_MARK,
+     _RELEASE_R2_TESTS_EDITS),
+    (_RELEASE_ARTIFACTS_TESTS, _RELEASE_ARTIFACTS_TESTS_MARK,
+     _RELEASE_ARTIFACTS_TESTS_EDITS),
+    (_CANARY_RELEASE_PIPELINE_TESTS, _CANARY_RELEASE_PIPELINE_TESTS_MARK,
+     _CANARY_RELEASE_PIPELINE_TESTS_EDITS),
+    (_RELEASE_CHANNELS_NATIVE_TESTS, _RELEASE_CHANNELS_NATIVE_TESTS_MARK,
+     _RELEASE_CHANNELS_NATIVE_TESTS_EDITS),
+    (_HTTPS_ORIGIN_HEAD_TESTS, _HTTPS_ORIGIN_HEAD_TESTS_MARK,
+     _HTTPS_ORIGIN_HEAD_TESTS_EDITS),
+    (_MUSL_BOOTSTRAP_TESTS, _MUSL_BOOTSTRAP_TESTS_MARK,
+     _MUSL_BOOTSTRAP_TESTS_EDITS),
+    (_CANARY_APT_RETENTION_TESTS, _CANARY_APT_RETENTION_TESTS_MARK,
+     _CANARY_APT_RETENTION_TESTS_EDITS),
+    (_DESKTOP_BUILD_CACHE_TESTS, _DESKTOP_BUILD_CACHE_TESTS_MARK,
+     _DESKTOP_BUILD_CACHE_TESTS_EDITS),
+    (_BUNDLE_NATIVE_TESTS, _BUNDLE_NATIVE_TESTS_MARK,
+     _BUNDLE_NATIVE_TESTS_EDITS),
+    (_CODE_HEALTH_TESTS, _CODE_HEALTH_TESTS_MARK,
+     _CODE_HEALTH_TESTS_EDITS),
+
 )
 
 
@@ -17614,6 +19360,106 @@ def _marker_edits(dst: str, rel: str, marker: str, edits, *,
         text = text.replace(before, after, 1)
     _sgl_write(dst, rel, text)
     return True
+
+
+def _reconcile_channel_artifacts(dst: str) -> list[str]:
+    """Adopt upstream's per-arch bundle selection in ``channel_artifacts``.
+
+    The fork file still picks its universal bundle with ``single()``, which
+    rejects the complete universal+per-arch set upstream candidates carry.
+    The fork file has no fork deltas, so the three upstream deltas apply
+    verbatim: the multi-name import, ``select_windows_bundles`` with
+    per-arch validation, and the ``is_canary_tag`` policy read.  Fail closed
+    when any anchor has moved.
+    """
+    rel = _CHANNEL_ARTIFACTS
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    edits = (
+        (
+            "from scripts.bundles.release_artifacts import single, validate_windows_bundle, write_appinstaller\n",
+            "from scripts.bundles.release_artifacts import (\n"
+            "    select_windows_bundles,\n"
+            "    single,\n"
+            "    validate_windows_arch_bundle,\n"
+            "    validate_windows_bundle,\n"
+            "    write_appinstaller,\n"
+            ")\n",
+        ),
+        (
+            "    bundle_name = single(name for name in files if name.endswith(\".msixbundle\") and not name.startswith(\"Store-\"))\n"
+            "    if local_bytes:\n"
+            "        validate_windows_bundle(root / bundle_name, windows)\n",
+            "    bundle_name, per_arch = select_windows_bundles(files)\n"
+            "    if local_bytes:\n"
+            "        validate_windows_bundle(root / bundle_name, windows)\n"
+            "        for row in windows:\n"
+            "            if row[\"arch\"] in per_arch:\n"
+            "                validate_windows_arch_bundle(root / per_arch[row[\"arch\"]], row)\n",
+        ),
+        (
+            "    from nastech_cli.update_channel import published_canary_timestamp\n",
+            "    from nastech_cli.update_channel import is_canary_tag\n",
+        ),
+        (
+            "\"policy\": (\"canary-release\" if published_canary_timestamp(tag) else \"stable-release\") if tag else \"preview\", \"head\": None}\n",
+            "\"policy\": (\"canary-release\" if is_canary_tag(tag) else \"stable-release\") if tag else \"preview\", \"head\": None}\n",
+        ),
+    )
+    changed = False
+    for index, (before, after) in enumerate(edits, start=1):
+        if after in text and before not in text:
+            continue
+        if text.count(before) != 1:
+            raise ValueError(
+                f"{rel} no longer matches channel-artifacts rewrite #{index}; "
+                "re-derive the upstream adoption against its current body instead of guessing.")
+        text = text.replace(before, after, 1)
+        changed = True
+    if not changed:
+        return []
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return [rel]
+
+
+_REGISTRY_DISCOVERY_HELPERS = 'def _is_registry_register_call(node: ast.AST) -> bool:\n    """True when *node* is a ``registry.register(...)`` call expression."""\n    if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):\n        return False\n    func = node.value.func\n    return (\n        isinstance(func, ast.Attribute) and func.attr == "register"\n        and isinstance(func.value, ast.Name) and func.value.id == "registry")\n\n\ndef _module_registers_tools(module_path: Path) -> bool:\n    """True when the module body (or a module-level ``for``) calls ``registry.register(...)``.\n    Only module-body statements count, so helpers registering inside a function are skipped;\n    a text prefilter avoids ``ast.parse`` for files lacking both words."""\n    try:\n        source = module_path.read_text(encoding="utf-8-sig")\n        if "registry" not in source or "register" not in source:\n            return False\n        tree = ast.parse(source, filename=str(module_path))\n    except (OSError, SyntaxError):\n        return False\n    # Table-driven modules register several tools from one loop, still at import time.\n    return any(\n        _is_registry_register_call(stmt)\n        or (isinstance(stmt, ast.For) and any(_is_registry_register_call(s) for s in stmt.body))\n        for stmt in tree.body)\n\n\ndef _tool_module_candidates(tools_path: Path) -> list[Path]:\n    """Flat ``tools/*.py`` modules plus the package entry point ``tools/<pkg>/tool.py``, in one\n    sorted list. Only ``tool.py`` is scanned in a package, so every other file in it is a library\n    by construction. Sorted after merging: ``register()`` lets a same-name, same-toolset duplicate\n    overwrite silently, so the import order must not depend on file depth."""\n    candidates = list(tools_path.glob("*.py")) + list(tools_path.glob("*/tool.py"))\n    return sorted(candidates)\n'
+
+
+def _reconcile_registry_discovery_helpers(dst: str) -> list[str]:
+    """Keep the fork's discovery-scan helpers in ``tools/registry.py``.
+
+    The fork's ``scripts/check_tool_discovery.py`` answers both of its
+    questions through ``tools.registry`` (``_module_registers_tools`` /
+    ``_tool_module_candidates``); the replay's upstream registry carries
+    neither, so the check would ImportError.  Insert the fork's own helper
+    bodies verbatim ahead of ``discover_builtin_tools`` when absent.
+    """
+    rel = "tools/registry.py"
+    path = os.path.join(dst, rel)
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    if "_module_registers_tools" in text:
+        return []
+    anchor = "def discover_builtin_tools("
+    if text.count(anchor) != 1:
+        raise ValueError(
+            f"{rel} carries no single discover_builtin_tools definition to "
+            "anchor the fork discovery helpers on; re-derive the insertion "
+            "against its current layout instead of guessing.")
+    text = text.replace(anchor, _REGISTRY_DISCOVERY_HELPERS + "\n\n" + anchor, 1)
+    if "\nimport ast\n" not in text:
+        first_import = text.index("\nimport ")
+        line_end = text.index("\n", first_import + 1)
+        text = text[:line_end + 1] + "import ast\n" + text[line_end + 1:]
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return [rel]
 
 
 def _reconcile_fork_lane_release_surface(dst: str) -> list[str]:
