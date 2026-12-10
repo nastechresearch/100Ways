@@ -18574,8 +18574,18 @@ def _reconcile_signing_gated_defaults(dst: str) -> bool:
     # Termux is on by default on this fork (see _LANES_DEFAULT_FORK), so the
     # canary set keeps it too: upstream's opt-in exclusion would silently
     # drop the Termux APT channel from every canary publication.
-    text = _sgl_sub(text, _LANES_CANARY, _LANES_CANARY_FORK,
-                    rel=_LANES_MODULE, done=_LANES_CANARY_FORK)
+    try:
+        text = _sgl_sub(text, _LANES_CANARY, _LANES_CANARY_FORK,
+                        rel=_LANES_MODULE, done=_LANES_CANARY_FORK)
+    except SigningGatedLaneError:
+        # Upstream reformatted the CANARY line (run 48471547829): accept any
+        # single-line frozenset-difference spelling of the upstream set and
+        # rewrite it to the fork line; anything else still fails closed.
+        matches = list(re.finditer(r"^CANARY\s*=\s*frozenset\(NAMES\)\s*-\s*\{[^}]*\}[^\S\n]*$",
+                                   text, re.M))
+        if len(matches) != 1:
+            raise
+        text = text[:matches[0].start()] + _LANES_CANARY_FORK + text[matches[0].end():].removeprefix("\n")
     if text != before:
         _sgl_write(dst, _LANES_MODULE, text)
     return text != before

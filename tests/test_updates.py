@@ -9278,6 +9278,26 @@ def test_signing_gated_defaults_keep_termux_on_the_canary_set(tmp_path):
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is False
 
 
+def test_signing_gated_defaults_tolerate_reformatted_canary_anchor(tmp_path):
+    """Upstream reformatting the CANARY line must not fail the sync closed.
+
+    Run 48471547829 failed closed when neither the exact upstream line nor the
+    fork line was present (reformatted anchor). The fork intent is unchanged:
+    Termux stays on the canary set.
+    """
+    lanes = tmp_path / "scripts" / "releases" / "lanes.py"
+    lanes.parent.mkdir(parents=True)
+    lanes.write_text(
+        _LANES_DEFAULT
+        + "CANARY = frozenset(NAMES) - {'upgrade', 'termux'}\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_signing_gated_defaults(str(tmp_path)) is True
+    text = lanes.read_text(encoding="utf-8")
+    assert 'CANARY = frozenset(NAMES) - {"upgrade"}\n' in text
+    assert _reconcile_signing_gated_defaults(str(tmp_path)) is False
+
+
 @pytest.mark.parametrize("drop", [1, 4])
 def test_fork_lane_release_fails_loudly_when_upstream_moved(tmp_path, drop):
     """A rewrite that stopped matching raises; it never no-ops into a silent red lane."""
