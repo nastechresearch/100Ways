@@ -14820,6 +14820,47 @@ def test_release_artifacts_download_helpers_port_upstream_block(tmp_path):
     assert _reconcile_release_artifacts_download_helpers(str(tmp_path)) == []
 
 
+def test_release_artifacts_helpers_with_lint_comment_are_accepted(tmp_path):
+    """The fork's helpers carry a lint annotation on one line; that is not a move.
+
+    Pipeline run 48658701165 failed closed: the fork file's feed-verification
+    helpers match upstream's verbatim except a ``health: allow F821`` suffix on
+    the sha512 line, which the verbatim check read as "helpers have moved".
+    Present helper definitions are the acceptance test, not byte identity.
+    """
+    rel = "scripts/bundles/release_artifacts.py"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "import http.client\n"
+        "import ssl\n"
+        "import time\n"
+        "import urllib.error\n"
+        "import urllib.request\n"
+        "from collections.abc import Callable\n"
+        "from dataclasses import dataclass, field\n"
+        "from urllib.parse import unquote, urlsplit\n"
+        "def _download_verified_artifact(*args):\n"
+        "    pass\n"
+        "def _sha512_base64(file):\n"
+        "    return base64.b64encode(hashlib.file_digest(file.open('rb'), 'sha512').digest()).decode('ascii')  # health: allow F821 -- inherited verbatim from upstream\n"
+        "def _verify_blockmap_size(artifact):\n"
+        "    pass\n"
+        "def _require_feed_entry(feed_name, entries, artifact):\n"
+        "    pass\n"
+        "def _verify_mac_feed_dmg(root, package, dmg, *, expect_feed):\n"
+        "    pass\n"
+        "def _verify_macos_dmg(root, arch, package, expected_team, *, expect_feed):\n"
+        "    pass\n"
+        "def materialize(manifest, root, *, public_base):\n"
+        "    if chosen is gh_transport:\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_release_artifacts_download_helpers(str(tmp_path)) == []
+    assert _reconcile_release_artifacts_download_helpers(str(tmp_path)) == []
+
+
 def test_desktop_overview_link_expectation_follows_the_branded_fixture(tmp_path):
     """The pane names the button by the fixture href's host+path; the expectation must too."""
     rel = "apps/desktop/src/app/redesign/overview-pane.test.tsx"

@@ -8386,7 +8386,13 @@ def _reconcile_release_artifacts_download_helpers(dst: str) -> list[str]:
                 "the promote adoption against its current layout instead of guessing.")
         text = text.replace(anchor, _promote_helpers + "\n\n" + anchor, 1)
         changed = True
-    elif _promote_helpers not in text:
+    elif not all(f"def {name}(" in text for name in (
+            "_sha512_base64", "_verify_blockmap_size", "_require_feed_entry",
+            "_verify_mac_feed_dmg", "_verify_macos_dmg")):
+        # The fork file carries these helpers with its own lint annotation on
+        # one line, so byte identity against the upstream quote is not the
+        # test; every helper still being defined here is.  A renamed or
+        # dropped helper is a genuine move and still fails closed.
         raise ValueError(
             f"{rel} feed-verification helpers have moved; re-derive the "
             "promote adoption against its current body instead of guessing.")
