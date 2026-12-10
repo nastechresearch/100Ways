@@ -18764,6 +18764,34 @@ def _reconcile_unsigned_desktop_callers(dst: str) -> bool:
         job_lines = [i for i, line in enumerate(lines)
                      if re.match(rf"^      jobs: {re.escape(job)}[ \t]*$", line.rstrip("\n"))]
         if not job_lines:
+            if job == "win32-bundle":
+                # Upstream modularized the bundle assembly into its own workflow
+                # (desktop-release-win32-bundle.yml): its caller leg declares
+                # skip-signed directly, with no ``jobs:`` line to anchor on.
+                uses_lines = [i for i, line in enumerate(lines)
+                              if "desktop-release-win32-bundle.yml" in line]
+                if len(uses_lines) == 1:
+                    idx = uses_lines[0]
+                    found = None
+                    insert_at = idx + 1
+                    cursor = idx + 1
+                    while cursor < len(lines):
+                        line = lines[cursor]
+                        if not line.strip():
+                            break
+                        if len(line) - len(line.lstrip(" ")) < 6:
+                            break
+                        if re.match(r"^      skip-signed:", line):
+                            found = cursor
+                            break
+                        if re.match(r"^      release-phase:", line):
+                            insert_at = cursor + 1
+                        cursor += 1
+                    if found is not None:
+                        lines[found] = "      skip-signed: true\n"
+                    else:
+                        lines.insert(insert_at, "      skip-signed: true\n")
+                    continue
             if _desktop_leg_retired("".join(lines), job):
                 continue
             raise UnsignedDesktopCallerError(

@@ -9315,6 +9315,36 @@ def test_unsigned_desktop_callers_tolerate_reworded_legs(tmp_path):
     assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is False
 
 
+def test_unsigned_desktop_callers_declare_modular_win32_bundle_unsigned(tmp_path):
+    """Upstream split win32-bundle into its own workflow; its caller leg declares unsigned there."""
+    from hundredways.updates import _reconcile_unsigned_desktop_callers
+
+    workflow = tmp_path / ".github" / "workflows" / "stable-release.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(
+        "jobs:\n"
+        "  candidates:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      jobs: darwin-arm64\n"
+        "  candidates-win32-bundle:\n"
+        "    uses: ./.github/workflows/desktop-release-win32-bundle.yml\n"
+        "    with:\n"
+        "      release-phase: candidate\n"
+        "      skip-signed: ${{ !fromJSON(needs.admit.outputs.lanes).windows }}\n"
+        "  candidates-linux:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      jobs: linux-x64\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is True
+    text = workflow.read_text(encoding="utf-8")
+    assert "      jobs: darwin-arm64\n      skip-signed: true\n" in text
+    assert "      release-phase: candidate\n      skip-signed: true\n" in text
+    assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is False
+
+
 def test_signing_gated_defaults_tolerate_reformatted_canary_anchor(tmp_path):
     """Upstream reformatting the CANARY line must not fail the sync closed.
 
