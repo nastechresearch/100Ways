@@ -9186,6 +9186,43 @@ def test_fork_lane_release_rewrites_current_upstream_lanes_test(tmp_path):
     assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
 
 
+def test_fork_lane_release_rewrites_current_upstream_bundle_native_test(tmp_path):
+    """The bundle-native chromium pair must match upstream's split tests.
+
+    Upstream split the macOS-only chromium test into macOS/Linux (defer) and
+    Windows (ship for the signing pass) tests. The fork ships unsigned, so
+    its pair collapses both back into one all-targets deferral test
+    (pipeline run 48569084491 reached the graph rewrite first; this pair was
+    drifted behind it).
+    """
+    rel = "tests/scripts/test_bundle_native.py"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '@pytest.mark.parametrize("target", ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"])\n'
+        "def test_macos_and_linux_bundles_leave_chromium_to_the_first_use_install(target):\n"
+        '    """macOS and Linux bundles leave Chromium to browser.launcher\'s first-use install into the writable store."""\n'
+        "    bundled = native._bundle_package_names(target)\n"
+        '    assert "chromium" not in bundled\n'
+        '    assert {"python", "uv"} <= set(bundled)\n'
+        "\n"
+        "\n"
+        '@pytest.mark.parametrize("target", ["win32-x64", "win32-arm64"])\n'
+        "def test_windows_bundles_ship_chromium_for_the_signing_pass(target):\n"
+        '    """Smart App Control blocks PM\'s unsigned Chrome for Testing download, so Windows bundles carry Chromium\n'
+        '    in the payload store, where the bundle\'s signing pass signs every .exe and .dll."""\n'
+        "    bundled = native._bundle_package_names(target)\n"
+        '    assert "chromium" in bundled\n'
+        '    assert {"python", "uv"} <= set(bundled)\n',
+        encoding="utf-8",
+    )
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "def test_desktop_bundles_leave_chromium_to_the_first_use_install(target):" in text
+    assert "test_windows_bundles_ship_chromium_for_the_signing_pass" not in text
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
+
+
 def test_fork_lane_release_noops_on_a_tree_without_the_release_files(tmp_path):
     """A pre-lane tree has nothing to align: absence is a no-op, not an error."""
     assert _reconcile_fork_lane_release_surface(str(tmp_path / "empty")) == []
@@ -14628,12 +14665,13 @@ def test_native_chromium_deferral_applies_on_all_targets(tmp_path):
     path = tmp_path.joinpath(*rel.split("/"))
     path.parent.mkdir(parents=True)
     path.write_text(
-        '_FIRST_USE_ON_MACOS = frozenset({"chromium"})\n'
-        '    left_out = _FIRST_USE_ON_MACOS if target.startswith("darwin-") else frozenset()\n',
+        '_FIRST_USE_TOOLS = frozenset({"chromium"})\n'
+        '_SIGNED_ON_WINDOWS = frozenset({"chromium"})\n'
+        '    left_out = _FIRST_USE_TOOLS - _SIGNED_ON_WINDOWS if target.startswith("win32-") else _FIRST_USE_TOOLS\n',
         encoding="utf-8",
     )
     assert _reconcile_native_chromium_deferral(str(tmp_path)) == [rel]
-    assert "left_out = _FIRST_USE_ON_MACOS\n" in path.read_text(encoding="utf-8")
+    assert "left_out = _FIRST_USE_TOOLS\n" in path.read_text(encoding="utf-8")
     assert _reconcile_native_chromium_deferral(str(tmp_path)) == []
 
 

@@ -8171,12 +8171,13 @@ def _pin_stage_receipt_cache_mode(lines: list[str], rel: str) -> list[str]:
 
 
 def _reconcile_native_chromium_deferral(dst: str) -> list[str]:
-    """Defer chromium to first use on every target, as upstream bundles do.
+    """Defer chromium to first use on every target.
 
     The fork's native bundler left chromium out only on macOS (where the
     Squirrel updater cannot fetch the 1 GiB zip); upstream defers it on
-    every target because the browser tool installs it on first use.  The
-    bundle-size contract the candidate tests assert is upstream's.
+    macOS/Linux and ships a signed copy on Windows for its signing pass.
+    The fork signs nothing, so the deferral stays all-targets and the
+    bundle-size contract the candidate tests assert is the fork's.
     """
     rel = "scripts/bundles/native.py"
     path = os.path.join(dst, rel)
@@ -8184,18 +8185,24 @@ def _reconcile_native_chromium_deferral(dst: str) -> list[str]:
         return []
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
-    new = "    left_out = _FIRST_USE_ON_MACOS\n"
-    if new in text:
+    new = "    left_out = _FIRST_USE_TOOLS\n"
+    if new in text or "    left_out = _FIRST_USE_ON_MACOS\n" in text:
         return []
-    old = '    left_out = _FIRST_USE_ON_MACOS if target.startswith("darwin-") else frozenset()\n'
-    if text.count(old) != 1:
-        raise ValueError(
-            f"{rel} carries neither the all-targets nor the macOS-only "
-            "chromium deferral; re-derive the anchor against upstream's "
-            "current _bundle_package_names instead of guessing.")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text.replace(old, new, 1))
-    return [rel]
+    # Upstream now ships (signed) Chromium on Windows for its signing pass;
+    # the fork signs nothing, so the deferral stays all-targets.
+    olds = (
+        '    left_out = _FIRST_USE_TOOLS - _SIGNED_ON_WINDOWS if target.startswith("win32-") else _FIRST_USE_TOOLS\n',
+        '    left_out = _FIRST_USE_ON_MACOS if target.startswith("darwin-") else frozenset()\n',
+    )
+    for old in olds:
+        if text.count(old) == 1:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text.replace(old, new, 1))
+            return [rel]
+    raise ValueError(
+        f"{rel} carries neither the all-targets nor the macOS-only "
+        "chromium deferral; re-derive the anchor against upstream's "
+        "current _bundle_package_names instead of guessing.")
 
 
 def _reconcile_release_artifacts_download_helpers(dst: str) -> list[str]:
@@ -19238,7 +19245,7 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
 ''',
     ),
     (
-        r'''    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade", "termux"}
+        r'''    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade", "termux", "windows-store"}
 ''',
         r'''    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade"}
 ''',
@@ -19462,7 +19469,7 @@ _BUNDLE_NATIVE_TESTS = "tests/scripts/test_bundle_native.py"
 _BUNDLE_NATIVE_TESTS_MARK = 'def test_desktop_bundles_leave_chromium_to_the_first_use_install('
 _BUNDLE_NATIVE_TESTS_EDITS = (
     (
-        'def test_macos_bundles_leave_chromium_to_the_first_use_install():\n    """The browser tool installs PM\'s pinned Chromium on first use. Shipping it pushed the macOS update\n    ZIP past 1 GiB, which Squirrel.Mac before Electron 44.7 crashes on while downloading."""\n    mac = native._bundle_package_names("darwin-arm64")\n    assert "chromium" not in mac\n    assert {"python", "uv"} <= set(mac)\n    for target in ("win32-x64", "win32-arm64", "linux-x64"):\n        assert "chromium" in native._bundle_package_names(target)',
+        '@pytest.mark.parametrize("target", ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"])\ndef test_macos_and_linux_bundles_leave_chromium_to_the_first_use_install(target):\n    """macOS and Linux bundles leave Chromium to browser.launcher\'s first-use install into the writable store."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)\n\n\n@pytest.mark.parametrize("target", ["win32-x64", "win32-arm64"])\ndef test_windows_bundles_ship_chromium_for_the_signing_pass(target):\n    """Smart App Control blocks PM\'s unsigned Chrome for Testing download, so Windows bundles carry Chromium\n    in the payload store, where the bundle\'s signing pass signs every .exe and .dll."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" in bundled\n    assert {"python", "uv"} <= set(bundled)',
         '@pytest.mark.parametrize("target", [\n    "darwin-arm64",\n    "darwin-x64",\n    "win32-x64",\n    "win32-arm64",\n    "linux-x64",\n    "linux-arm64",\n])\ndef test_desktop_bundles_leave_chromium_to_the_first_use_install(target):\n    """Every desktop bundle leaves Chromium to browser.launcher\'s first-use install into the writable store."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)',
     ),
 )
