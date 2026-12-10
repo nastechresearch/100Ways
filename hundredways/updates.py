@@ -5985,6 +5985,38 @@ _BUNDLED_UNSIGNED_BUILD_NEW_1 = """\
           python scripts/bundles/desktop.py --prepared "$env:RUNNER_TEMP/desktop-job/prepared.json" --variant bundled
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 """
+# The bundled-build leg also gained a $builtShared flag (seeded before the guard,
+# set inside it) so the Store variant can reuse the shared build.  The fork
+# builds unconditionally, so the flag is simply always true after the build.
+_BUNDLED_UNSIGNED_BUILD_OLD_1_MOVED_2 = """\
+        run: |
+          if ($env:LEGACY_COMMIT_BUILD -eq 'true') {
+              Remove-Item Env:NASTECH_PAYLOAD_TAG -ErrorAction SilentlyContinue
+              $env:NASTECH_PAYLOAD_VERSION = $env:NASTECH_CORE_VERSION
+          }
+          $builtShared = $false
+          if ($env:SKIP_SIGNED -ne 'true') {
+              python scripts/bundles/desktop.py --prepared "$env:RUNNER_TEMP/desktop-job/prepared.json" --variant bundled
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $builtShared = $true
+          }
+"""
+_BUNDLED_UNSIGNED_BUILD_NEW_1_MOVED_2 = """\
+        run: |
+          if ($env:LEGACY_COMMIT_BUILD -eq 'true') {
+              Remove-Item Env:NASTECH_PAYLOAD_TAG -ErrorAction SilentlyContinue
+              $env:NASTECH_PAYLOAD_VERSION = $env:NASTECH_CORE_VERSION
+          }
+          $builtShared = $false
+          # The bundled package is built whether or not it can be signed: the lane ships
+          # these bytes, the architecture audit scans them and the handoff stages them.
+          # Signing is masked off above, so electron-builder's windowsSigning() gets no
+          # certificate and emits unsigned bytes -- the same way the macOS legs have always
+          # built without a Developer ID. What skip-signed gates is publication.
+          python scripts/bundles/desktop.py --prepared "$env:RUNNER_TEMP/desktop-job/prepared.json" --variant bundled
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $builtShared = $true
+"""
 # The same bundled-build leg carries an extra commit-identity preamble on the newer
 # layout.  Both layouts are accepted so the guard survives either shape; the fork's
 # edit still lifts the signing precondition and keeps every upstream line in place.
@@ -6311,7 +6343,7 @@ _BUNDLED_WORKFLOW_EDITS = (
 )
 
 # Three legs changed shape without changing what the fork needs from them: the
-# bundled-build step gained a commit-identity preamble, the updater-feed step
+# bundled-build step gained a commit-identity preamble and a $builtShared flag, the updater-feed step
 # gained a release root line, and the payload-signature restore stopped keying
 # on ``steps.payload-signatures.outputs.cache-primary-key``.  Keep the earlier
 # anchors too, keyed by the table entry they stand in for, so a candidate
@@ -6323,6 +6355,7 @@ _BUNDLED_MOVED_LEG_EDITS = {
     ),
     _BUNDLED_UNSIGNED_BUILD_OLD_1: (
         (_BUNDLED_UNSIGNED_BUILD_OLD_1_MOVED, _BUNDLED_UNSIGNED_BUILD_NEW_1_MOVED),
+        (_BUNDLED_UNSIGNED_BUILD_OLD_1_MOVED_2, _BUNDLED_UNSIGNED_BUILD_NEW_1_MOVED_2),
     ),
     _BUNDLED_UNSIGNED_LEGS_OLD_3: (
         (_BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED, _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED),

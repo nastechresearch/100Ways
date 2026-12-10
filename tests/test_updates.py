@@ -1385,6 +1385,43 @@ def test_desktop_release_leg_guards_apply_the_ruamel_wrapped_macos_recorder(tmp_
     assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
 
 
+def test_desktop_release_leg_guards_apply_the_builtshared_bundled_build(tmp_path):
+    """Upstream's bundled build sets ``$builtShared`` inside the signing guard.
+
+    Pipeline run 48576444036 failed closed: neither the original nor the
+    preamble moved-leg anchor matched, because the leg gained the
+    ``$builtShared`` flag (and its ``= $false`` seed) around the same build.
+    The guard must lift the precondition on that shape too, keeping the flag.
+    """
+    candidate, path = _desktop_release_legs_tree(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    old3 = _BUNDLED_WORKFLOW_EDITS[2][0]
+    moved_old = (
+        "        run: |\n"
+        "          if ($env:LEGACY_COMMIT_BUILD -eq 'true') {\n"
+        "              Remove-Item Env:NASTECH_PAYLOAD_TAG -ErrorAction SilentlyContinue\n"
+        "              $env:NASTECH_PAYLOAD_VERSION = $env:NASTECH_CORE_VERSION\n"
+        "          }\n"
+        "          $builtShared = $false\n"
+        "          if ($env:SKIP_SIGNED -ne 'true') {\n"
+        '              python scripts/bundles/desktop.py --prepared "$env:RUNNER_TEMP/desktop-job/prepared.json" --variant bundled\n'
+        "              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+        "              $builtShared = $true\n"
+        "          }\n"
+    )
+    assert text.count(old3) == 1
+    path.write_text(text.replace(old3, moved_old, 1), encoding="utf-8")
+
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == [_BUNDLED_WORKFLOW_REL]
+    updated = path.read_text(encoding="utf-8")
+    assert "if ($env:SKIP_SIGNED -ne 'true') {" not in updated
+    assert "          $builtShared = $false\n" in updated
+    assert "          $builtShared = $true\n" in updated
+    for _label, marker in _BUNDLED_LEG_MARKERS:
+        assert marker in updated
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
+
+
 def test_desktop_release_leg_guards_stops_when_the_workflow_moves(tmp_path):
     """A workflow matching neither layout would ship the fork's guards as absent."""
     candidate, path = _desktop_release_legs_tree(tmp_path)
