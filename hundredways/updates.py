@@ -7210,7 +7210,7 @@ def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, r2_serv
     payload = b'AppImage transport fixture only'
     (release / filename).write_bytes(payload)
     (release / ('canary-linux.yml' if arch == 'x64' else 'canary-linux-arm64.yml')).write_bytes(b'version: fixture\n')
-    jobs = _workflow()['jobs']
+    jobs = workflow_jobs('desktop-release-linux.yml')
     (stage,) = [step for step in jobs[linux_builds(jobs)[target]]['steps']
                 if 'scripts.releases.handoff stage' in step.get('run', '')]
     staged = shell_step(tmp_path, r2_server, '', '', {**env, 'NASTECH_ARCHIVE_TAG': TAG, 'TARGET': target},
@@ -7218,7 +7218,8 @@ def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, r2_serv
     assert staged.returncode == 0, staged.stdout + staged.stderr
 
     # Public smoke must validate and fetch the exact arch-pinned AppImage without R2 credentials.
-    validate_step = smoke_workflow()['jobs']['validate']['steps'][0]['run']
+    validate_step = next(step['run'] for step in smoke_workflow()['jobs']['smoke']['steps']
+                         if step.get('id') == 'validate-target')
     for bad in ('linux/x64/zip', 'linux/arm64/dmg', 'linux/riscv64/appimage'):
         assert shell_step(tmp_path, r2_server, '', '', {'TARGET': bad}, script=validate_step).returncode != 0
     assert shell_step(tmp_path, r2_server, '', '', {'TARGET': f'linux/{arch}/appimage'}, script=validate_step).returncode == 0
@@ -7244,7 +7245,7 @@ def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, release
     payload = b'AppImage transport fixture only'
     (release / filename).write_bytes(payload)
     (release / ('canary-linux.yml' if arch == 'x64' else 'canary-linux-arm64.yml')).write_bytes(b'version: fixture\n')
-    jobs = _workflow()['jobs']
+    jobs = workflow_jobs('desktop-release-linux.yml')
     (stage,) = [step for step in jobs[linux_builds(jobs)[target]]['steps']
                 if 'scripts.releases.handoff stage' in step.get('run', '')]
     staged = shell_step(tmp_path, None, '', '', {**env, 'NASTECH_ARCHIVE_TAG': TAG, 'TARGET': target},
@@ -7252,7 +7253,8 @@ def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, release
     assert staged.returncode == 0, staged.stdout + staged.stderr
 
     # Public smoke must validate and fetch the exact arch-pinned AppImage without R2 credentials.
-    validate_step = smoke_workflow()['jobs']['validate']['steps'][0]['run']
+    validate_step = next(step['run'] for step in smoke_workflow()['jobs']['smoke']['steps']
+                         if step.get('id') == 'validate-target')
     for bad in ('linux/x64/zip', 'linux/arm64/dmg', 'linux/riscv64/appimage'):
         assert shell_step(tmp_path, None, '', '', {'TARGET': bad}, script=validate_step).returncode != 0
     assert shell_step(tmp_path, None, '', '', {'TARGET': f'linux/{arch}/appimage'}, script=validate_step).returncode == 0
