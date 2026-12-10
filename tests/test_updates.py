@@ -1482,7 +1482,8 @@ def test_the_release_leg_guards_land_on_upstreams_real_workflow(tmp_path):
 
 
 # Upstream's handoff-plane files as the sync actually sees them -- the branded bytes at
-# 71736c9f32.  The union tree built from ``_HANDOFF_SURFACES`` proves the table applies to
+# 71736c9f32 (the smoke workflow at 61f4f151e1, after upstream collapsed it to one job).
+# The union tree built from ``_HANDOFF_SURFACES`` proves the table applies to
 # itself; these fixtures prove it still names bytes upstream ships, which is the only way a
 # retired shape gets caught before it silently reverts a fork PR.
 HANDOFF_FIXTURES = Path(__file__).parent / "fixtures" / "desktop_handoff"

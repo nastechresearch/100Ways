@@ -6878,11 +6878,13 @@ _HANDOFF_SMOKE_WORKFLOW_NEW_1 = """\
 
 """
 _HANDOFF_SMOKE_WORKFLOW_OLD_2 = """\
-    env: &smoke-env
+    env:
+      PLATFORM: ${{ inputs.platform }}
 """
 _HANDOFF_SMOKE_WORKFLOW_NEW_2 = """\
-    env: &smoke-env
+    env:
       GH_TOKEN: ${{ github.token }}
+      PLATFORM: ${{ inputs.platform }}
 """
 _HANDOFF_SMOKE_WORKFLOW_OLD_3 = """\
           python -m scripts.releases.handoff fetch --public-base "$PUBLIC_BASE" "${args[@]}" \\
