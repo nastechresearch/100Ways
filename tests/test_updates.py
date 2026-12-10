@@ -9278,6 +9278,43 @@ def test_signing_gated_defaults_keep_termux_on_the_canary_set(tmp_path):
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is False
 
 
+def test_unsigned_desktop_callers_tolerate_reworded_legs(tmp_path):
+    """A reworded caller leg (extra lines around skip-signed) still gets declared unsigned.
+
+    Pipeline run 48552485688 failed closed because the exact block anchor for
+    the win32-arm64 leg no longer matched upstream's current workflow shape.
+    """
+    from hundredways.updates import _reconcile_unsigned_desktop_callers
+
+    workflow = tmp_path / ".github" / "workflows" / "stable-release.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(
+        "jobs:\n"
+        "  candidates:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      jobs: darwin-arm64\n"
+        "      release-phase: candidate\n"
+        "  candidates-win:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      jobs: win32-arm64\n"
+        "      skip-store: ${{ !fromJSON(needs.admit.outputs.lanes)['windows-store'] }}\n"
+        "      skip-signed: ${{ !fromJSON(needs.admit.outputs.lanes).windows }}\n"
+        "  candidates-linux:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      jobs: linux-x64\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is True
+    text = workflow.read_text(encoding="utf-8")
+    assert "      jobs: darwin-arm64\n      skip-signed: true\n" in text
+    assert ("      skip-store: ${{ !fromJSON(needs.admit.outputs.lanes)['windows-store'] }}\n"
+            "      skip-signed: true\n") in text
+    assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is False
+
+
 def test_signing_gated_defaults_tolerate_reformatted_canary_anchor(tmp_path):
     """Upstream reformatting the CANARY line must not fail the sync closed.
 

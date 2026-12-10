@@ -18754,25 +18754,51 @@ def _reconcile_unsigned_desktop_callers(dst: str) -> bool:
     if text is None or "desktop-bundled-release.yml" not in text:
         return False
     before = text
-    for job, old, new in _UNSIGNED_DESKTOP_CALLER_EDITS:
-        if new in text:
-            continue
-        if old not in text:
-            if _desktop_leg_retired(text, job):
+    # Line-based rewrite (run 48552485688): upstream keeps rewording the leg
+    # block around skip-signed, so exact block anchors fail closed on wording
+    # drift alone. The leg is identified by its ``jobs:`` line; within its
+    # block the first ``skip-signed:`` line becomes ``skip-signed: true``, or
+    # the declaration is inserted after ``skip-tests:`` (else after ``jobs:``).
+    lines = text.splitlines(keepends=True)
+    for job in _UNSIGNED_DESKTOP_JOBS:
+        job_lines = [i for i, line in enumerate(lines)
+                     if re.match(rf"^      jobs: {re.escape(job)}[ \t]*$", line.rstrip("\n"))]
+        if not job_lines:
+            if _desktop_leg_retired("".join(lines), job):
                 continue
             raise UnsignedDesktopCallerError(
-                f"{_STABLE_RELEASE_WORKFLOW} no longer contains the {job} desktop caller leg "
-                f"{old!r}, but still names {job}: upstream reworded the leg that builds this "
+                f"{_STABLE_RELEASE_WORKFLOW} no longer contains the {job} desktop caller leg, "
+                f"but still names {job}: upstream reworded the leg that builds this "
                 "fork's desktop package. Re-derive _UNSIGNED_DESKTOP_CALLER_EDITS against "
                 "upstream's current workflow before the next sync, or the desktop lanes ship "
                 "signed-or-nothing again."
             )
-        if text.count(old) != 1:
+        if len(job_lines) != 1:
             raise UnsignedDesktopCallerError(
-                f"{_STABLE_RELEASE_WORKFLOW} has {text.count(old)} copies of the {job} desktop "
+                f"{_STABLE_RELEASE_WORKFLOW} has {len(job_lines)} copies of the {job} desktop "
                 f"caller leg, so which leg to declare unsigned is ambiguous"
             )
-        text = text.replace(old, new, 1)
+        idx = job_lines[0]
+        found = None
+        insert_at = idx + 1
+        cursor = idx + 1
+        while cursor < len(lines):
+            line = lines[cursor]
+            if not line.strip():
+                break
+            if len(line) - len(line.lstrip(" ")) < 6:
+                break
+            if re.match(r"^      skip-signed:", line):
+                found = cursor
+                break
+            if re.match(r"^      skip-tests:", line):
+                insert_at = cursor + 1
+            cursor += 1
+        if found is not None:
+            lines[found] = "      skip-signed: true\n"
+        else:
+            lines.insert(insert_at, "      skip-signed: true\n")
+    text = "".join(lines)
     callers = set(_CALLER_JOB_RE.findall(text))
     unknown = sorted(callers - {*_UNSIGNED_DESKTOP_JOBS, *_UNSIGNED_NON_DESKTOP_JOBS})
     if unknown:
