@@ -11836,6 +11836,9 @@ def test_the_fork_pin_plane_files_resolve_fork_side(tmp_path):
     assert "tests/scripts/test_macos_channel_artifact_record.py" in (
         updates._FORK_PREFERRED_DIVERGENCE_FILES
     )
+    assert "tests/scripts/test_windows_autoupdate_promotion.py" in (
+        updates._FORK_PREFERRED_DIVERGENCE_FILES
+    )
 
 
 def test_an_off_table_body_collision_still_fails_the_sync(tmp_path):
@@ -14232,6 +14235,37 @@ def test_e2e_desktop_core_collision_keeps_the_branded_sharded_shape(tmp_path):
     text = (Path(dst) / rel).read_text()
     assert text == upstream
     assert "matrix.shard" in text and "timeout-minutes: 40" in text
+
+
+def test_native_collision_keeps_branded_expanded_first_use_set():
+    """Upstream expanded _FIRST_USE_TOOLS (llamacpp engines, Windows signing set).
+
+    The fork's stale copy defers Chromium only; taking it whole would pack the
+    engines upstream now leaves to on-demand install.  The branded candidate
+    (with the deferral table's unconditional left_out) owns the file.
+    """
+    rel = "scripts/bundles/native.py"
+    ours = (
+        '_SIGNED_ON_WINDOWS = frozenset({"chromium"})\n'
+        '_FIRST_USE_TOOLS = frozenset({"chromium", "llamacpp-cpu"})\n'
+        "left_out = _FIRST_USE_TOOLS\n"
+        "def pack_uv_cache_archive():\n"
+        "    pass\n"
+    )
+    theirs = (
+        '_FIRST_USE_TOOLS = frozenset({"chromium"})\n'
+        "left_out = _FIRST_USE_TOOLS\n"
+    )
+    assert updates._resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == ours
+
+
+def test_waiver_collision_keeps_branded_packaged_bundle_name():
+    """Upstream renamed the packaged-bundle leg; the candidate's plan matches the new name."""
+    rel = "tests/scripts/test_release_waiver.py"
+    ours = 'bundle = f"{signed} / Windows packaged bundle (open-app-update)"\n'
+    theirs = 'bundle = f"{signed} / packaged bundle (open-app-update)"\n'
+    assert updates._resolve_collision_taking_branded_release_plane(
+        ours, theirs, rel, BrandingRules()) == ours
 
 
 def test_r2_collision_keeps_branded_and_reapplies_fork_deltas(tmp_path):

@@ -13029,6 +13029,12 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     # above); upstream's graph test now asserts the opposite, so the fork's
     # copy wins its hunks.
     "tests/ci/test_stable_release_graph.py",
+    # The fork stages the Termux APT tree in this promotion test (its own
+    # flat-feed plane); the lane-surface edits rewrite the same staging call
+    # region from upstream's older shape, so the fork's copy -- which already
+    # carries those lane rewrites from the last sync plus the Termux block --
+    # wins its collided hunks.
+    "tests/scripts/test_windows_autoupdate_promotion.py",
 )
 
 # Upstream reshaped the whole release plane around per-dispatch claim tags while
@@ -13113,6 +13119,14 @@ _UPSTREAM_AUTHORITATIVE_RELEASE_PLANE: dict[str, tuple[str, ...]] = {
     # _reconcile_validate_installed_ld_paths.
     "scripts/termux/validate_installed.py": (
         "def build_validation_env", "def _wait_processes_gone", "def proof_home_dir",
+    ),
+    # Upstream renamed the packaged-bundle leg the waiver test plans around
+    # ("Windows packaged bundle"); the fork's copy changed the adjacent
+    # signed-URL line instead, so the two edits collide as one hunk.  The
+    # branded text carries the renamed leg the candidate's waiver.plan
+    # matches; the fork side holds no test the branded text lacks.
+    "tests/scripts/test_release_waiver.py": (
+        "Windows packaged bundle (open-app-update)",
     ),
 }
 
@@ -13215,6 +13229,18 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("def snapshot(",),
         ("SNAPSHOT_RUNTIME_TREES", "core.autocrlf=false"),
     ),
+    # The fork's native.py is a branded snapshot from before upstream
+    # expanded _FIRST_USE_TOOLS to the llamacpp engines and added the
+    # Windows signing-pass set; both sides rewrote the same _bundle_package_names
+    # region.  The candidate (branded tip plus _reconcile_native_chromium_deferral,
+    # which runs before the replay) is the correct text: it keeps the expanded
+    # first-use set and still defers Chromium on every target.  The fork side
+    # holds no def or constant the branded text lacks (verified by AST).
+    "scripts/bundles/native.py": (
+        ("_SIGNED_ON_WINDOWS", "llamacpp-cpu", "def pack_uv_cache_archive"),
+        ("left_out = _FIRST_USE_TOOLS",),
+        ("_SIGNED_ON_WINDOWS", "llamacpp-cpu"),
+    ),
     "tests/scripts/test_bundle_payload.py": (
         ("INERT_SNAPSHOT_DIRS",
          "def test_sealed_snapshot_keeps_the_whatsapp_bridge",
@@ -13224,11 +13250,13 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
     ),
     # Upstream sharded the desktop-core E2E matrix and raised the hang bound;
     # the fork's copy predates both (unsharded, timeout 30).  The branded
-    # sharded shape is the correct candidate text.
+    # sharded shape is the correct candidate text.  The fork has since gained
+    # the sharded shape at the old shard count, so the stale-copy discriminator
+    # is upstream's current shard list, not sharding itself.
     ".github/workflows/e2e-desktop-core.yml": (
         ("matrix.shard", "Desktop core E2E (Linux,", "timeout-minutes: 40"),
-        ("Desktop core E2E (Linux)",),
-        ("matrix.shard",),
+        ("Desktop core E2E (Linux",),
+        ("shard: [1, 2, 3, 4, 5, 6]",),
     ),
     # The fork's transport helpers are re-applied after the replay by
     # _reconcile_r2_fork_deltas; the file body itself is upstream's current
@@ -13251,17 +13279,14 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("composed = ET.fromstring",),
         ("from defusedxml import ElementTree as SafeET",),
     ),
-    # Upstream rebuilt the installed-proof env into build_validation_env
-    # with process-tree teardown helpers; the fork's short copy predates
-    # the rebuild, so a clean replay takes the stale fork file whole.
-    # The fork's only non-brand divergence is two LD_LIBRARY_PATH
-    # entries, re-applied after the replay (see
+    # scripts/termux/validate_installed.py deliberately has no whole-file
+    # entry any more: the fork's copy caught up with upstream's
+    # build_validation_env rebuild, so the old stale-copy absent anchor
+    # ("def build_validation_env") now matches the fork side and fails the
+    # guard closed.  Collisions here take the branded side through
+    # _UPSTREAM_AUTHORITATIVE_RELEASE_PLANE instead, and the fork's two
+    # LD_LIBRARY_PATH entries are re-applied after the replay (see
     # _reconcile_validate_installed_ld_paths).
-    "scripts/termux/validate_installed.py": (
-        ("def build_validation_env", "def _wait_processes_gone", "def proof_home_dir"),
-        ("def stop_child_tree(", "def validate_update_refusal("),
-        ("def build_validation_env",),
-    ),
     # The install-e2e leg workflows are upstream's leg_retry shape since the
     # fold to one retrying step; the fork's copies predate it and carry a
     # bootstrap_skip guard whose producer the candidate's tests/install
@@ -13328,8 +13353,6 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
     "tests/scripts/test_icon_generation_exit.py": (
         "def test_rewrite_replaces_a_container_whose_smaller_frame_changed",
         "composed = ET.fromstring"),
-    "scripts/termux/validate_installed.py": (
-        "def build_validation_env(", "def validate_update_refusal("),
     ".github/workflows/install-e2e-macos-run.yml": ("leg_retry.py", "bootstrap_skip"),
     ".github/workflows/install-e2e-windows-run.yml": ("leg_retry.py", "bootstrap_skip"),
     ".github/workflows/install-e2e-run.yml": ("leg_retry.py", "Run install + update E2E"),
@@ -13342,6 +13365,7 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
     "scripts/check_tool_discovery.py": ("def main(", "def unreached_registrations("),
     "scripts/releases/job_groups.py": ("JOB_GROUPS", "JOB_GROUPS"),
     "scripts/bundles/payload.py": ("INERT_SNAPSHOT_DIRS", "INERT_SNAPSHOT_DIRS"),
+    "scripts/bundles/native.py": ("_SIGNED_ON_WINDOWS", "left_out = _FIRST_USE_TOOLS"),
     "tests/scripts/test_bundle_payload.py": (
         "def test_release_version_comes_from_the_release_identity_not_the_checkout",
         "def test_release_version_comes_from_the_release_identity_not_the_checkout",
