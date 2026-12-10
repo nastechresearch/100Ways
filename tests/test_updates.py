@@ -9141,6 +9141,51 @@ def test_fork_lane_release_pairs_apply_once_and_reach_a_fixed_point(tmp_path, re
     assert path.read_text(encoding="utf-8") == text
 
 
+def test_fork_lane_release_rewrites_current_upstream_lanes_test(tmp_path):
+    """Rewrite #1 must match upstream's current default-lanes test verbatim.
+
+    Pipeline run 48563507608 failed closed: upstream added windows-store
+    canary assertions to ``test_the_default_builds_everything_but_termux...``,
+    so the exact pair no longer matched. Re-derived against upstream HEAD.
+    """
+    rel = "tests/scripts/test_release_lanes.py"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '"""The stable release lanes: what a lane set builds, tests, and records in its claim."""\n'
+        "import pytest\n"
+        "\n"
+        "from scripts.releases import lanes as lane_set\n"
+        "\n"
+        "\n"
+        "def test_the_default_builds_everything_but_termux_and_diagnostic_linux():\n"
+        '    assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux", "linux"}\n'
+        "    assert lane_set.select() == lane_set.DEFAULT\n"
+        '    assert "linux" in lane_set.CANARY\n'
+        '    assert "termux" not in lane_set.CANARY\n'
+        '    assert "windows-store" not in lane_set.CANARY\n'
+        '    assert "termux" in lane_set.select(policy="canary", with_=["termux"])\n'
+        '    assert "windows-store" in lane_set.select(policy="canary", with_=["windows-store"])\n'
+        '    assert not lane_set.has_bundles(["linux"])\n'
+        "    assert lane_set.DIAGNOSTIC_CALLS.isdisjoint(lane_set.CANDIDATE_CALLS)\n"
+        "\n"
+        "\n"
+        '@pytest.mark.parametrize("kwargs,expected", [\n'
+        '    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES)),\n'
+        "])\n"
+        "def test_flags():\n"
+        '    assert lane_set.flags(lane_set.DEFAULT)["desktop-channel"] is True\n'
+        "    assert lane_set.runs_smokes(lane_set.DEFAULT)\n"
+        "    assert lane_set.advances_desktop(lane_set.DEFAULT)\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "OUT_OF_DEFAULT = {" in text
+    assert "def test_the_default_ships_every_lane_this_fork_publishes():" in text
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
+
+
 def test_fork_lane_release_noops_on_a_tree_without_the_release_files(tmp_path):
     """A pre-lane tree has nothing to align: absence is a no-op, not an error."""
     assert _reconcile_fork_lane_release_surface(str(tmp_path / "empty")) == []
