@@ -18779,6 +18779,9 @@ def _reconcile_unsigned_desktop_callers(dst: str) -> bool:
                         line = lines[cursor]
                         if not line.strip():
                             break
+                        if re.match(r"^    with:\s*$", line.rstrip("\n")):
+                            cursor += 1
+                            continue
                         if len(line) - len(line.lstrip(" ")) < 6:
                             break
                         if re.match(r"^      skip-signed:", line):
