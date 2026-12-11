@@ -35,8 +35,8 @@ Issues = "https://github.com/nastechresearch/100ways/issues"
 100ways = "hundredways.cli:main"
 
 [project.optional-dependencies]
-ai = ["httpx>=0.28,<1"]
-telegram = ["httpx>=0.28,<1"]
+ai = ["httpx>=0.29.0,<1"]
+telegram = ["httpx>=0.29.0,<1"]
 dev = [
   "pytest>=8.3,<9",
   "ruff>=0.9,<1",
