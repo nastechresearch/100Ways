@@ -1385,6 +1385,43 @@ def test_desktop_release_leg_guards_apply_the_ruamel_wrapped_macos_recorder(tmp_
     assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
 
 
+def test_desktop_release_leg_guards_apply_the_builtshared_bundled_build(tmp_path):
+    """Upstream's bundled build sets ``$builtShared`` inside the signing guard.
+
+    Pipeline run 48576444036 failed closed: neither the original nor the
+    preamble moved-leg anchor matched, because the leg gained the
+    ``$builtShared`` flag (and its ``= $false`` seed) around the same build.
+    The guard must lift the precondition on that shape too, keeping the flag.
+    """
+    candidate, path = _desktop_release_legs_tree(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    old3 = _BUNDLED_WORKFLOW_EDITS[2][0]
+    moved_old = (
+        "        run: |\n"
+        "          if ($env:LEGACY_COMMIT_BUILD -eq 'true') {\n"
+        "              Remove-Item Env:NASTECH_PAYLOAD_TAG -ErrorAction SilentlyContinue\n"
+        "              $env:NASTECH_PAYLOAD_VERSION = $env:NASTECH_CORE_VERSION\n"
+        "          }\n"
+        "          $builtShared = $false\n"
+        "          if ($env:SKIP_SIGNED -ne 'true') {\n"
+        '              python scripts/bundles/desktop.py --prepared "$env:RUNNER_TEMP/desktop-job/prepared.json" --variant bundled\n'
+        "              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+        "              $builtShared = $true\n"
+        "          }\n"
+    )
+    assert text.count(old3) == 1
+    path.write_text(text.replace(old3, moved_old, 1), encoding="utf-8")
+
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == [_BUNDLED_WORKFLOW_REL]
+    updated = path.read_text(encoding="utf-8")
+    assert "if ($env:SKIP_SIGNED -ne 'true') {" not in updated
+    assert "          $builtShared = $false\n" in updated
+    assert "          $builtShared = $true\n" in updated
+    for _label, marker in _BUNDLED_LEG_MARKERS:
+        assert marker in updated
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
+
+
 def test_desktop_release_leg_guards_stops_when_the_workflow_moves(tmp_path):
     """A workflow matching neither layout would ship the fork's guards as absent."""
     candidate, path = _desktop_release_legs_tree(tmp_path)
@@ -1445,7 +1482,8 @@ def test_the_release_leg_guards_land_on_upstreams_real_workflow(tmp_path):
 
 
 # Upstream's handoff-plane files as the sync actually sees them -- the branded bytes at
-# 71736c9f32.  The union tree built from ``_HANDOFF_SURFACES`` proves the table applies to
+# 71736c9f32 (the smoke workflow at 61f4f151e1, after upstream collapsed it to one job).
+# The union tree built from ``_HANDOFF_SURFACES`` proves the table applies to
 # itself; these fixtures prove it still names bytes upstream ships, which is the only way a
 # retired shape gets caught before it silently reverts a fork PR.
 HANDOFF_FIXTURES = Path(__file__).parent / "fixtures" / "desktop_handoff"
@@ -9141,6 +9179,88 @@ def test_fork_lane_release_pairs_apply_once_and_reach_a_fixed_point(tmp_path, re
     assert path.read_text(encoding="utf-8") == text
 
 
+def test_fork_lane_release_rewrites_current_upstream_lanes_test(tmp_path):
+    """Rewrite #1 must match upstream's current default-lanes test verbatim.
+
+    Pipeline run 48563507608 failed closed: upstream added windows-store
+    canary assertions to ``test_the_default_builds_everything_but_termux...``,
+    so the exact pair no longer matched. Re-derived against upstream HEAD.
+    """
+    rel = "tests/scripts/test_release_lanes.py"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '"""The stable release lanes: what a lane set builds, tests, and records in its claim."""\n'
+        "import pytest\n"
+        "\n"
+        "from scripts.releases import lanes as lane_set\n"
+        "\n"
+        "\n"
+        "def test_the_default_builds_everything_but_termux_and_diagnostic_linux():\n"
+        '    assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux", "linux"}\n'
+        "    assert lane_set.select() == lane_set.DEFAULT\n"
+        '    assert "linux" in lane_set.CANARY\n'
+        '    assert "termux" not in lane_set.CANARY\n'
+        '    assert "windows-store" not in lane_set.CANARY\n'
+        '    assert "termux" in lane_set.select(policy="canary", with_=["termux"])\n'
+        '    assert "windows-store" in lane_set.select(policy="canary", with_=["windows-store"])\n'
+        '    assert not lane_set.has_bundles(["linux"])\n'
+        "    assert lane_set.DIAGNOSTIC_CALLS.isdisjoint(lane_set.CANDIDATE_CALLS)\n"
+        "\n"
+        "\n"
+        '@pytest.mark.parametrize("kwargs,expected", [\n'
+        '    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES)),\n'
+        "])\n"
+        "def test_flags():\n"
+        '    assert lane_set.flags(lane_set.DEFAULT)["desktop-channel"] is True\n'
+        "    assert lane_set.runs_smokes(lane_set.DEFAULT)\n"
+        "    assert lane_set.advances_desktop(lane_set.DEFAULT)\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "OUT_OF_DEFAULT = {" in text
+    assert "def test_the_default_ships_every_lane_this_fork_publishes():" in text
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
+
+
+def test_fork_lane_release_rewrites_current_upstream_bundle_native_test(tmp_path):
+    """The bundle-native chromium pair must match upstream's split tests.
+
+    Upstream split the macOS-only chromium test into macOS/Linux (defer) and
+    Windows (ship for the signing pass) tests. The fork ships unsigned, so
+    its pair collapses both back into one all-targets deferral test
+    (pipeline run 48569084491 reached the graph rewrite first; this pair was
+    drifted behind it).
+    """
+    rel = "tests/scripts/test_bundle_native.py"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '@pytest.mark.parametrize("target", ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"])\n'
+        "def test_macos_and_linux_bundles_leave_chromium_to_the_first_use_install(target):\n"
+        '    """macOS and Linux bundles leave Chromium to browser.launcher\'s first-use install into the writable store."""\n'
+        "    bundled = native._bundle_package_names(target)\n"
+        '    assert "chromium" not in bundled\n'
+        '    assert {"python", "uv"} <= set(bundled)\n'
+        "\n"
+        "\n"
+        '@pytest.mark.parametrize("target", ["win32-x64", "win32-arm64"])\n'
+        "def test_windows_bundles_ship_chromium_for_the_signing_pass(target):\n"
+        '    """Smart App Control blocks PM\'s unsigned Chrome for Testing download, so Windows bundles carry Chromium\n'
+        '    in the payload store, where the bundle\'s signing pass signs every .exe and .dll."""\n'
+        "    bundled = native._bundle_package_names(target)\n"
+        '    assert "chromium" in bundled\n'
+        '    assert {"python", "uv"} <= set(bundled)\n',
+        encoding="utf-8",
+    )
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "def test_desktop_bundles_leave_chromium_to_the_first_use_install(target):" in text
+    assert "test_windows_bundles_ship_chromium_for_the_signing_pass" not in text
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
+
+
 def test_fork_lane_release_noops_on_a_tree_without_the_release_files(tmp_path):
     """A pre-lane tree has nothing to align: absence is a no-op, not an error."""
     assert _reconcile_fork_lane_release_surface(str(tmp_path / "empty")) == []
@@ -9270,6 +9390,93 @@ def test_signing_gated_defaults_keep_termux_on_the_canary_set(tmp_path):
     lanes.write_text(
         _LANES_DEFAULT
         + 'CANARY = frozenset(NAMES) - {"upgrade", "termux"}\n',
+        encoding="utf-8",
+    )
+    assert _reconcile_signing_gated_defaults(str(tmp_path)) is True
+    text = lanes.read_text(encoding="utf-8")
+    assert 'CANARY = frozenset(NAMES) - {"upgrade"}\n' in text
+    assert _reconcile_signing_gated_defaults(str(tmp_path)) is False
+
+
+def test_unsigned_desktop_callers_tolerate_reworded_legs(tmp_path):
+    """A reworded caller leg (extra lines around skip-signed) still gets declared unsigned.
+
+    Pipeline run 48552485688 failed closed because the exact block anchor for
+    the win32-arm64 leg no longer matched upstream's current workflow shape.
+    """
+    from hundredways.updates import _reconcile_unsigned_desktop_callers
+
+    workflow = tmp_path / ".github" / "workflows" / "stable-release.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(
+        "jobs:\n"
+        "  candidates:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      jobs: darwin-arm64\n"
+        "      release-phase: candidate\n"
+        "  candidates-win:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      jobs: win32-arm64\n"
+        "      skip-store: ${{ !fromJSON(needs.admit.outputs.lanes)['windows-store'] }}\n"
+        "      skip-signed: ${{ !fromJSON(needs.admit.outputs.lanes).windows }}\n"
+        "  candidates-linux:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      jobs: linux-x64\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is True
+    text = workflow.read_text(encoding="utf-8")
+    assert "      jobs: darwin-arm64\n      skip-signed: true\n" in text
+    assert ("      skip-store: ${{ !fromJSON(needs.admit.outputs.lanes)['windows-store'] }}\n"
+            "      skip-signed: true\n") in text
+    assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is False
+
+
+def test_unsigned_desktop_callers_declare_modular_win32_bundle_unsigned(tmp_path):
+    """Upstream split win32-bundle into its own workflow; its caller leg declares unsigned there."""
+    from hundredways.updates import _reconcile_unsigned_desktop_callers
+
+    workflow = tmp_path / ".github" / "workflows" / "stable-release.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(
+        "jobs:\n"
+        "  candidates:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      jobs: darwin-arm64\n"
+        "  candidates-win32-bundle:\n"
+        "    uses: ./.github/workflows/desktop-release-win32-bundle.yml\n"
+        "    with:\n"
+        "      release-phase: candidate\n"
+        "      skip-signed: ${{ !fromJSON(needs.admit.outputs.lanes).windows }}\n"
+        "  candidates-linux:\n"
+        "    uses: ./.github/workflows/desktop-bundled-release.yml\n"
+        "    with:\n"
+        "      jobs: linux-x64\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is True
+    text = workflow.read_text(encoding="utf-8")
+    assert "      jobs: darwin-arm64\n      skip-signed: true\n" in text
+    assert "      release-phase: candidate\n      skip-signed: true\n" in text
+    assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is False
+
+
+def test_signing_gated_defaults_tolerate_reformatted_canary_anchor(tmp_path):
+    """Upstream reformatting the CANARY line must not fail the sync closed.
+
+    Run 48471547829 failed closed when neither the exact upstream line nor the
+    fork line was present (reformatted anchor). The fork intent is unchanged:
+    Termux stays on the canary set.
+    """
+    lanes = tmp_path / "scripts" / "releases" / "lanes.py"
+    lanes.parent.mkdir(parents=True)
+    lanes.write_text(
+        _LANES_DEFAULT
+        + "CANARY = frozenset(NAMES) - {'upgrade', 'termux'}\n",
         encoding="utf-8",
     )
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is True
@@ -11627,6 +11834,9 @@ def test_the_fork_pin_plane_files_resolve_fork_side(tmp_path):
     assert ".github/workflows/docs-search-monitor.yml" in updates._FORK_PREFERRED_DIVERGENCE_FILES
     assert ".github/workflows/docs-site-checks.yml" in updates._FORK_PREFERRED_DIVERGENCE_FILES
     assert "tests/scripts/test_macos_channel_artifact_record.py" in (
+        updates._FORK_PREFERRED_DIVERGENCE_FILES
+    )
+    assert "tests/scripts/test_windows_autoupdate_promotion.py" in (
         updates._FORK_PREFERRED_DIVERGENCE_FILES
     )
 
@@ -14027,6 +14237,37 @@ def test_e2e_desktop_core_collision_keeps_the_branded_sharded_shape(tmp_path):
     assert "matrix.shard" in text and "timeout-minutes: 40" in text
 
 
+def test_native_collision_keeps_branded_expanded_first_use_set():
+    """Upstream expanded _FIRST_USE_TOOLS (llamacpp engines, Windows signing set).
+
+    The fork's stale copy defers Chromium only; taking it whole would pack the
+    engines upstream now leaves to on-demand install.  The branded candidate
+    (with the deferral table's unconditional left_out) owns the file.
+    """
+    rel = "scripts/bundles/native.py"
+    ours = (
+        '_SIGNED_ON_WINDOWS = frozenset({"chromium"})\n'
+        '_FIRST_USE_TOOLS = frozenset({"chromium", "llamacpp-cpu"})\n'
+        "left_out = _FIRST_USE_TOOLS\n"
+        "def pack_uv_cache_archive():\n"
+        "    pass\n"
+    )
+    theirs = (
+        '_FIRST_USE_TOOLS = frozenset({"chromium"})\n'
+        "left_out = _FIRST_USE_TOOLS\n"
+    )
+    assert updates._resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == ours
+
+
+def test_waiver_collision_keeps_branded_packaged_bundle_name():
+    """Upstream renamed the packaged-bundle leg; the candidate's plan matches the new name."""
+    rel = "tests/scripts/test_release_waiver.py"
+    ours = 'bundle = f"{signed} / Windows packaged bundle (open-app-update)"\n'
+    theirs = 'bundle = f"{signed} / packaged bundle (open-app-update)"\n'
+    assert updates._resolve_collision_taking_branded_release_plane(
+        ours, theirs, rel, BrandingRules()) == ours
+
+
 def test_r2_collision_keeps_branded_and_reapplies_fork_deltas(tmp_path):
     """The branded download plane wins; the fork transport layer rides again after it."""
     rel = "scripts/releases/r2.py"
@@ -14496,12 +14737,13 @@ def test_native_chromium_deferral_applies_on_all_targets(tmp_path):
     path = tmp_path.joinpath(*rel.split("/"))
     path.parent.mkdir(parents=True)
     path.write_text(
-        '_FIRST_USE_ON_MACOS = frozenset({"chromium"})\n'
-        '    left_out = _FIRST_USE_ON_MACOS if target.startswith("darwin-") else frozenset()\n',
+        '_FIRST_USE_TOOLS = frozenset({"chromium"})\n'
+        '_SIGNED_ON_WINDOWS = frozenset({"chromium"})\n'
+        '    left_out = _FIRST_USE_TOOLS - _SIGNED_ON_WINDOWS if target.startswith("win32-") else _FIRST_USE_TOOLS\n',
         encoding="utf-8",
     )
     assert _reconcile_native_chromium_deferral(str(tmp_path)) == [rel]
-    assert "left_out = _FIRST_USE_ON_MACOS\n" in path.read_text(encoding="utf-8")
+    assert "left_out = _FIRST_USE_TOOLS\n" in path.read_text(encoding="utf-8")
     assert _reconcile_native_chromium_deferral(str(tmp_path)) == []
 
 
@@ -14575,6 +14817,47 @@ def test_release_artifacts_download_helpers_port_upstream_block(tmp_path):
     assert "def _pointer_publisher(" in text
     assert "if chosen is gh_transport:" in text
     assert "from scripts.releases import gh_transport" in text
+    assert _reconcile_release_artifacts_download_helpers(str(tmp_path)) == []
+
+
+def test_release_artifacts_helpers_with_lint_comment_are_accepted(tmp_path):
+    """The fork's helpers carry a lint annotation on one line; that is not a move.
+
+    Pipeline run 48658701165 failed closed: the fork file's feed-verification
+    helpers match upstream's verbatim except a ``health: allow F821`` suffix on
+    the sha512 line, which the verbatim check read as "helpers have moved".
+    Present helper definitions are the acceptance test, not byte identity.
+    """
+    rel = "scripts/bundles/release_artifacts.py"
+    path = tmp_path.joinpath(*rel.split("/"))
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "import http.client\n"
+        "import ssl\n"
+        "import time\n"
+        "import urllib.error\n"
+        "import urllib.request\n"
+        "from collections.abc import Callable\n"
+        "from dataclasses import dataclass, field\n"
+        "from urllib.parse import unquote, urlsplit\n"
+        "def _download_verified_artifact(*args):\n"
+        "    pass\n"
+        "def _sha512_base64(file):\n"
+        "    return base64.b64encode(hashlib.file_digest(file.open('rb'), 'sha512').digest()).decode('ascii')  # health: allow F821 -- inherited verbatim from upstream\n"
+        "def _verify_blockmap_size(artifact):\n"
+        "    pass\n"
+        "def _require_feed_entry(feed_name, entries, artifact):\n"
+        "    pass\n"
+        "def _verify_mac_feed_dmg(root, package, dmg, *, expect_feed):\n"
+        "    pass\n"
+        "def _verify_macos_dmg(root, arch, package, expected_team, *, expect_feed):\n"
+        "    pass\n"
+        "def materialize(manifest, root, *, public_base):\n"
+        "    if chosen is gh_transport:\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    assert _reconcile_release_artifacts_download_helpers(str(tmp_path)) == []
     assert _reconcile_release_artifacts_download_helpers(str(tmp_path)) == []
 
 

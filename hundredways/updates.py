@@ -5985,6 +5985,38 @@ _BUNDLED_UNSIGNED_BUILD_NEW_1 = """\
           python scripts/bundles/desktop.py --prepared "$env:RUNNER_TEMP/desktop-job/prepared.json" --variant bundled
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 """
+# The bundled-build leg also gained a $builtShared flag (seeded before the guard,
+# set inside it) so the Store variant can reuse the shared build.  The fork
+# builds unconditionally, so the flag is simply always true after the build.
+_BUNDLED_UNSIGNED_BUILD_OLD_1_MOVED_2 = """\
+        run: |
+          if ($env:LEGACY_COMMIT_BUILD -eq 'true') {
+              Remove-Item Env:NASTECH_PAYLOAD_TAG -ErrorAction SilentlyContinue
+              $env:NASTECH_PAYLOAD_VERSION = $env:NASTECH_CORE_VERSION
+          }
+          $builtShared = $false
+          if ($env:SKIP_SIGNED -ne 'true') {
+              python scripts/bundles/desktop.py --prepared "$env:RUNNER_TEMP/desktop-job/prepared.json" --variant bundled
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $builtShared = $true
+          }
+"""
+_BUNDLED_UNSIGNED_BUILD_NEW_1_MOVED_2 = """\
+        run: |
+          if ($env:LEGACY_COMMIT_BUILD -eq 'true') {
+              Remove-Item Env:NASTECH_PAYLOAD_TAG -ErrorAction SilentlyContinue
+              $env:NASTECH_PAYLOAD_VERSION = $env:NASTECH_CORE_VERSION
+          }
+          $builtShared = $false
+          # The bundled package is built whether or not it can be signed: the lane ships
+          # these bytes, the architecture audit scans them and the handoff stages them.
+          # Signing is masked off above, so electron-builder's windowsSigning() gets no
+          # certificate and emits unsigned bytes -- the same way the macOS legs have always
+          # built without a Developer ID. What skip-signed gates is publication.
+          python scripts/bundles/desktop.py --prepared "$env:RUNNER_TEMP/desktop-job/prepared.json" --variant bundled
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $builtShared = $true
+"""
 # The same bundled-build leg carries an extra commit-identity preamble on the newer
 # layout.  Both layouts are accepted so the guard survives either shape; the fork's
 # edit still lifts the signing precondition and keeps every upstream line in place.
@@ -6311,7 +6343,7 @@ _BUNDLED_WORKFLOW_EDITS = (
 )
 
 # Three legs changed shape without changing what the fork needs from them: the
-# bundled-build step gained a commit-identity preamble, the updater-feed step
+# bundled-build step gained a commit-identity preamble and a $builtShared flag, the updater-feed step
 # gained a release root line, and the payload-signature restore stopped keying
 # on ``steps.payload-signatures.outputs.cache-primary-key``.  Keep the earlier
 # anchors too, keyed by the table entry they stand in for, so a candidate
@@ -6323,6 +6355,7 @@ _BUNDLED_MOVED_LEG_EDITS = {
     ),
     _BUNDLED_UNSIGNED_BUILD_OLD_1: (
         (_BUNDLED_UNSIGNED_BUILD_OLD_1_MOVED, _BUNDLED_UNSIGNED_BUILD_NEW_1_MOVED),
+        (_BUNDLED_UNSIGNED_BUILD_OLD_1_MOVED_2, _BUNDLED_UNSIGNED_BUILD_NEW_1_MOVED_2),
     ),
     _BUNDLED_UNSIGNED_LEGS_OLD_3: (
         (_BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED, _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED),
@@ -6845,11 +6878,13 @@ _HANDOFF_SMOKE_WORKFLOW_NEW_1 = """\
 
 """
 _HANDOFF_SMOKE_WORKFLOW_OLD_2 = """\
-    env: &smoke-env
+    env:
+      PLATFORM: ${{ inputs.platform }}
 """
 _HANDOFF_SMOKE_WORKFLOW_NEW_2 = """\
-    env: &smoke-env
+    env:
       GH_TOKEN: ${{ github.token }}
+      PLATFORM: ${{ inputs.platform }}
 """
 _HANDOFF_SMOKE_WORKFLOW_OLD_3 = """\
           python -m scripts.releases.handoff fetch --public-base "$PUBLIC_BASE" "${args[@]}" \\
@@ -7175,7 +7210,7 @@ def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, r2_serv
     payload = b'AppImage transport fixture only'
     (release / filename).write_bytes(payload)
     (release / ('canary-linux.yml' if arch == 'x64' else 'canary-linux-arm64.yml')).write_bytes(b'version: fixture\n')
-    jobs = _workflow()['jobs']
+    jobs = workflow_jobs('desktop-release-linux.yml')
     (stage,) = [step for step in jobs[linux_builds(jobs)[target]]['steps']
                 if 'scripts.releases.handoff stage' in step.get('run', '')]
     staged = shell_step(tmp_path, r2_server, '', '', {**env, 'NASTECH_ARCHIVE_TAG': TAG, 'TARGET': target},
@@ -7183,7 +7218,8 @@ def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, r2_serv
     assert staged.returncode == 0, staged.stdout + staged.stderr
 
     # Public smoke must validate and fetch the exact arch-pinned AppImage without R2 credentials.
-    validate_step = smoke_workflow()['jobs']['validate']['steps'][0]['run']
+    validate_step = next(step['run'] for step in smoke_workflow()['jobs']['smoke']['steps']
+                         if step.get('id') == 'validate-target')
     for bad in ('linux/x64/zip', 'linux/arm64/dmg', 'linux/riscv64/appimage'):
         assert shell_step(tmp_path, r2_server, '', '', {'TARGET': bad}, script=validate_step).returncode != 0
     assert shell_step(tmp_path, r2_server, '', '', {'TARGET': f'linux/{arch}/appimage'}, script=validate_step).returncode == 0
@@ -7209,7 +7245,7 @@ def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, release
     payload = b'AppImage transport fixture only'
     (release / filename).write_bytes(payload)
     (release / ('canary-linux.yml' if arch == 'x64' else 'canary-linux-arm64.yml')).write_bytes(b'version: fixture\n')
-    jobs = _workflow()['jobs']
+    jobs = workflow_jobs('desktop-release-linux.yml')
     (stage,) = [step for step in jobs[linux_builds(jobs)[target]]['steps']
                 if 'scripts.releases.handoff stage' in step.get('run', '')]
     staged = shell_step(tmp_path, None, '', '', {**env, 'NASTECH_ARCHIVE_TAG': TAG, 'TARGET': target},
@@ -7217,7 +7253,8 @@ def test_public_smoke_fetches_the_receipt_bound_linux_appimage(tmp_path, release
     assert staged.returncode == 0, staged.stdout + staged.stderr
 
     # Public smoke must validate and fetch the exact arch-pinned AppImage without R2 credentials.
-    validate_step = smoke_workflow()['jobs']['validate']['steps'][0]['run']
+    validate_step = next(step['run'] for step in smoke_workflow()['jobs']['smoke']['steps']
+                         if step.get('id') == 'validate-target')
     for bad in ('linux/x64/zip', 'linux/arm64/dmg', 'linux/riscv64/appimage'):
         assert shell_step(tmp_path, None, '', '', {'TARGET': bad}, script=validate_step).returncode != 0
     assert shell_step(tmp_path, None, '', '', {'TARGET': f'linux/{arch}/appimage'}, script=validate_step).returncode == 0
@@ -8171,12 +8208,13 @@ def _pin_stage_receipt_cache_mode(lines: list[str], rel: str) -> list[str]:
 
 
 def _reconcile_native_chromium_deferral(dst: str) -> list[str]:
-    """Defer chromium to first use on every target, as upstream bundles do.
+    """Defer chromium to first use on every target.
 
     The fork's native bundler left chromium out only on macOS (where the
     Squirrel updater cannot fetch the 1 GiB zip); upstream defers it on
-    every target because the browser tool installs it on first use.  The
-    bundle-size contract the candidate tests assert is upstream's.
+    macOS/Linux and ships a signed copy on Windows for its signing pass.
+    The fork signs nothing, so the deferral stays all-targets and the
+    bundle-size contract the candidate tests assert is the fork's.
     """
     rel = "scripts/bundles/native.py"
     path = os.path.join(dst, rel)
@@ -8184,18 +8222,24 @@ def _reconcile_native_chromium_deferral(dst: str) -> list[str]:
         return []
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
-    new = "    left_out = _FIRST_USE_ON_MACOS\n"
-    if new in text:
+    new = "    left_out = _FIRST_USE_TOOLS\n"
+    if new in text or "    left_out = _FIRST_USE_ON_MACOS\n" in text:
         return []
-    old = '    left_out = _FIRST_USE_ON_MACOS if target.startswith("darwin-") else frozenset()\n'
-    if text.count(old) != 1:
-        raise ValueError(
-            f"{rel} carries neither the all-targets nor the macOS-only "
-            "chromium deferral; re-derive the anchor against upstream's "
-            "current _bundle_package_names instead of guessing.")
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text.replace(old, new, 1))
-    return [rel]
+    # Upstream now ships (signed) Chromium on Windows for its signing pass;
+    # the fork signs nothing, so the deferral stays all-targets.
+    olds = (
+        '    left_out = _FIRST_USE_TOOLS - _SIGNED_ON_WINDOWS if target.startswith("win32-") else _FIRST_USE_TOOLS\n',
+        '    left_out = _FIRST_USE_ON_MACOS if target.startswith("darwin-") else frozenset()\n',
+    )
+    for old in olds:
+        if text.count(old) == 1:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text.replace(old, new, 1))
+            return [rel]
+    raise ValueError(
+        f"{rel} carries neither the all-targets nor the macOS-only "
+        "chromium deferral; re-derive the anchor against upstream's "
+        "current _bundle_package_names instead of guessing.")
 
 
 def _reconcile_release_artifacts_download_helpers(dst: str) -> list[str]:
@@ -8342,7 +8386,13 @@ def _reconcile_release_artifacts_download_helpers(dst: str) -> list[str]:
                 "the promote adoption against its current layout instead of guessing.")
         text = text.replace(anchor, _promote_helpers + "\n\n" + anchor, 1)
         changed = True
-    elif _promote_helpers not in text:
+    elif not all(f"def {name}(" in text for name in (
+            "_sha512_base64", "_verify_blockmap_size", "_require_feed_entry",
+            "_verify_mac_feed_dmg", "_verify_macos_dmg")):
+        # The fork file carries these helpers with its own lint annotation on
+        # one line, so byte identity against the upstream quote is not the
+        # test; every helper still being defined here is.  A renamed or
+        # dropped helper is a genuine move and still fails closed.
         raise ValueError(
             f"{rel} feed-verification helpers have moved; re-derive the "
             "promote adoption against its current body instead of guessing.")
@@ -12985,6 +13035,12 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     # above); upstream's graph test now asserts the opposite, so the fork's
     # copy wins its hunks.
     "tests/ci/test_stable_release_graph.py",
+    # The fork stages the Termux APT tree in this promotion test (its own
+    # flat-feed plane); the lane-surface edits rewrite the same staging call
+    # region from upstream's older shape, so the fork's copy -- which already
+    # carries those lane rewrites from the last sync plus the Termux block --
+    # wins its collided hunks.
+    "tests/scripts/test_windows_autoupdate_promotion.py",
 )
 
 # Upstream reshaped the whole release plane around per-dispatch claim tags while
@@ -13069,6 +13125,14 @@ _UPSTREAM_AUTHORITATIVE_RELEASE_PLANE: dict[str, tuple[str, ...]] = {
     # _reconcile_validate_installed_ld_paths.
     "scripts/termux/validate_installed.py": (
         "def build_validation_env", "def _wait_processes_gone", "def proof_home_dir",
+    ),
+    # Upstream renamed the packaged-bundle leg the waiver test plans around
+    # ("Windows packaged bundle"); the fork's copy changed the adjacent
+    # signed-URL line instead, so the two edits collide as one hunk.  The
+    # branded text carries the renamed leg the candidate's waiver.plan
+    # matches; the fork side holds no test the branded text lacks.
+    "tests/scripts/test_release_waiver.py": (
+        "Windows packaged bundle (open-app-update)",
     ),
 }
 
@@ -13171,6 +13235,18 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("def snapshot(",),
         ("SNAPSHOT_RUNTIME_TREES", "core.autocrlf=false"),
     ),
+    # The fork's native.py is a branded snapshot from before upstream
+    # expanded _FIRST_USE_TOOLS to the llamacpp engines and added the
+    # Windows signing-pass set; both sides rewrote the same _bundle_package_names
+    # region.  The candidate (branded tip plus _reconcile_native_chromium_deferral,
+    # which runs before the replay) is the correct text: it keeps the expanded
+    # first-use set and still defers Chromium on every target.  The fork side
+    # holds no def or constant the branded text lacks (verified by AST).
+    "scripts/bundles/native.py": (
+        ("_SIGNED_ON_WINDOWS", "llamacpp-cpu", "def pack_uv_cache_archive"),
+        ("left_out = _FIRST_USE_TOOLS",),
+        ("_SIGNED_ON_WINDOWS", "llamacpp-cpu"),
+    ),
     "tests/scripts/test_bundle_payload.py": (
         ("INERT_SNAPSHOT_DIRS",
          "def test_sealed_snapshot_keeps_the_whatsapp_bridge",
@@ -13180,11 +13256,13 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
     ),
     # Upstream sharded the desktop-core E2E matrix and raised the hang bound;
     # the fork's copy predates both (unsharded, timeout 30).  The branded
-    # sharded shape is the correct candidate text.
+    # sharded shape is the correct candidate text.  The fork has since gained
+    # the sharded shape at the old shard count, so the stale-copy discriminator
+    # is upstream's current shard list, not sharding itself.
     ".github/workflows/e2e-desktop-core.yml": (
         ("matrix.shard", "Desktop core E2E (Linux,", "timeout-minutes: 40"),
-        ("Desktop core E2E (Linux)",),
-        ("matrix.shard",),
+        ("Desktop core E2E (Linux",),
+        ("shard: [1, 2, 3, 4, 5, 6]",),
     ),
     # The fork's transport helpers are re-applied after the replay by
     # _reconcile_r2_fork_deltas; the file body itself is upstream's current
@@ -13207,17 +13285,14 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("composed = ET.fromstring",),
         ("from defusedxml import ElementTree as SafeET",),
     ),
-    # Upstream rebuilt the installed-proof env into build_validation_env
-    # with process-tree teardown helpers; the fork's short copy predates
-    # the rebuild, so a clean replay takes the stale fork file whole.
-    # The fork's only non-brand divergence is two LD_LIBRARY_PATH
-    # entries, re-applied after the replay (see
+    # scripts/termux/validate_installed.py deliberately has no whole-file
+    # entry any more: the fork's copy caught up with upstream's
+    # build_validation_env rebuild, so the old stale-copy absent anchor
+    # ("def build_validation_env") now matches the fork side and fails the
+    # guard closed.  Collisions here take the branded side through
+    # _UPSTREAM_AUTHORITATIVE_RELEASE_PLANE instead, and the fork's two
+    # LD_LIBRARY_PATH entries are re-applied after the replay (see
     # _reconcile_validate_installed_ld_paths).
-    "scripts/termux/validate_installed.py": (
-        ("def build_validation_env", "def _wait_processes_gone", "def proof_home_dir"),
-        ("def stop_child_tree(", "def validate_update_refusal("),
-        ("def build_validation_env",),
-    ),
     # The install-e2e leg workflows are upstream's leg_retry shape since the
     # fold to one retrying step; the fork's copies predate it and carry a
     # bootstrap_skip guard whose producer the candidate's tests/install
@@ -13284,8 +13359,6 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
     "tests/scripts/test_icon_generation_exit.py": (
         "def test_rewrite_replaces_a_container_whose_smaller_frame_changed",
         "composed = ET.fromstring"),
-    "scripts/termux/validate_installed.py": (
-        "def build_validation_env(", "def validate_update_refusal("),
     ".github/workflows/install-e2e-macos-run.yml": ("leg_retry.py", "bootstrap_skip"),
     ".github/workflows/install-e2e-windows-run.yml": ("leg_retry.py", "bootstrap_skip"),
     ".github/workflows/install-e2e-run.yml": ("leg_retry.py", "Run install + update E2E"),
@@ -13298,6 +13371,7 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
     "scripts/check_tool_discovery.py": ("def main(", "def unreached_registrations("),
     "scripts/releases/job_groups.py": ("JOB_GROUPS", "JOB_GROUPS"),
     "scripts/bundles/payload.py": ("INERT_SNAPSHOT_DIRS", "INERT_SNAPSHOT_DIRS"),
+    "scripts/bundles/native.py": ("_SIGNED_ON_WINDOWS", "left_out = _FIRST_USE_TOOLS"),
     "tests/scripts/test_bundle_payload.py": (
         "def test_release_version_comes_from_the_release_identity_not_the_checkout",
         "def test_release_version_comes_from_the_release_identity_not_the_checkout",
@@ -18574,8 +18648,18 @@ def _reconcile_signing_gated_defaults(dst: str) -> bool:
     # Termux is on by default on this fork (see _LANES_DEFAULT_FORK), so the
     # canary set keeps it too: upstream's opt-in exclusion would silently
     # drop the Termux APT channel from every canary publication.
-    text = _sgl_sub(text, _LANES_CANARY, _LANES_CANARY_FORK,
-                    rel=_LANES_MODULE, done=_LANES_CANARY_FORK)
+    try:
+        text = _sgl_sub(text, _LANES_CANARY, _LANES_CANARY_FORK,
+                        rel=_LANES_MODULE, done=_LANES_CANARY_FORK)
+    except SigningGatedLaneError:
+        # Upstream reformatted the CANARY line (run 48471547829): accept any
+        # single-line frozenset-difference spelling of the upstream set and
+        # rewrite it to the fork line; anything else still fails closed.
+        matches = list(re.finditer(r"^CANARY\s*=\s*frozenset\(NAMES\)\s*-\s*\{[^}]*\}[^\S\n]*$",
+                                   text, re.M))
+        if len(matches) != 1:
+            raise
+        text = text[:matches[0].start()] + _LANES_CANARY_FORK + text[matches[0].end():].removeprefix("\n")
     if text != before:
         _sgl_write(dst, _LANES_MODULE, text)
     return text != before
@@ -18744,25 +18828,82 @@ def _reconcile_unsigned_desktop_callers(dst: str) -> bool:
     if text is None or "desktop-bundled-release.yml" not in text:
         return False
     before = text
-    for job, old, new in _UNSIGNED_DESKTOP_CALLER_EDITS:
-        if new in text:
-            continue
-        if old not in text:
-            if _desktop_leg_retired(text, job):
+    # Line-based rewrite (run 48552485688): upstream keeps rewording the leg
+    # block around skip-signed, so exact block anchors fail closed on wording
+    # drift alone. The leg is identified by its ``jobs:`` line; within its
+    # block the first ``skip-signed:`` line becomes ``skip-signed: true``, or
+    # the declaration is inserted after ``skip-tests:`` (else after ``jobs:``).
+    lines = text.splitlines(keepends=True)
+    for job in _UNSIGNED_DESKTOP_JOBS:
+        job_lines = [i for i, line in enumerate(lines)
+                     if re.match(rf"^      jobs: {re.escape(job)}[ \t]*$", line.rstrip("\n"))]
+        if not job_lines:
+            if job == "win32-bundle":
+                # Upstream modularized the bundle assembly into its own workflow
+                # (desktop-release-win32-bundle.yml): its caller leg declares
+                # skip-signed directly, with no ``jobs:`` line to anchor on.
+                uses_lines = [i for i, line in enumerate(lines)
+                              if "desktop-release-win32-bundle.yml" in line]
+                if len(uses_lines) == 1:
+                    idx = uses_lines[0]
+                    found = None
+                    insert_at = idx + 1
+                    cursor = idx + 1
+                    while cursor < len(lines):
+                        line = lines[cursor]
+                        if not line.strip():
+                            break
+                        if re.match(r"^    with:\s*$", line.rstrip("\n")):
+                            cursor += 1
+                            continue
+                        if len(line) - len(line.lstrip(" ")) < 6:
+                            break
+                        if re.match(r"^      skip-signed:", line):
+                            found = cursor
+                            break
+                        if re.match(r"^      release-phase:", line):
+                            insert_at = cursor + 1
+                        cursor += 1
+                    if found is not None:
+                        lines[found] = "      skip-signed: true\n"
+                    else:
+                        lines.insert(insert_at, "      skip-signed: true\n")
+                    continue
+            if _desktop_leg_retired("".join(lines), job):
                 continue
             raise UnsignedDesktopCallerError(
-                f"{_STABLE_RELEASE_WORKFLOW} no longer contains the {job} desktop caller leg "
-                f"{old!r}, but still names {job}: upstream reworded the leg that builds this "
+                f"{_STABLE_RELEASE_WORKFLOW} no longer contains the {job} desktop caller leg, "
+                f"but still names {job}: upstream reworded the leg that builds this "
                 "fork's desktop package. Re-derive _UNSIGNED_DESKTOP_CALLER_EDITS against "
                 "upstream's current workflow before the next sync, or the desktop lanes ship "
                 "signed-or-nothing again."
             )
-        if text.count(old) != 1:
+        if len(job_lines) != 1:
             raise UnsignedDesktopCallerError(
-                f"{_STABLE_RELEASE_WORKFLOW} has {text.count(old)} copies of the {job} desktop "
+                f"{_STABLE_RELEASE_WORKFLOW} has {len(job_lines)} copies of the {job} desktop "
                 f"caller leg, so which leg to declare unsigned is ambiguous"
             )
-        text = text.replace(old, new, 1)
+        idx = job_lines[0]
+        found = None
+        insert_at = idx + 1
+        cursor = idx + 1
+        while cursor < len(lines):
+            line = lines[cursor]
+            if not line.strip():
+                break
+            if len(line) - len(line.lstrip(" ")) < 6:
+                break
+            if re.match(r"^      skip-signed:", line):
+                found = cursor
+                break
+            if re.match(r"^      skip-tests:", line):
+                insert_at = cursor + 1
+            cursor += 1
+        if found is not None:
+            lines[found] = "      skip-signed: true\n"
+        else:
+            lines.insert(insert_at, "      skip-signed: true\n")
+    text = "".join(lines)
     callers = set(_CALLER_JOB_RE.findall(text))
     unknown = sorted(callers - {*_UNSIGNED_DESKTOP_JOBS, *_UNSIGNED_NON_DESKTOP_JOBS})
     if unknown:
@@ -18896,7 +19037,9 @@ def test_the_default_builds_everything_but_termux_and_diagnostic_linux():
     assert lane_set.select() == lane_set.DEFAULT
     assert "linux" in lane_set.CANARY
     assert "termux" not in lane_set.CANARY
+    assert "windows-store" not in lane_set.CANARY
     assert "termux" in lane_set.select(policy="canary", with_=["termux"])
+    assert "windows-store" in lane_set.select(policy="canary", with_=["windows-store"])
     assert not lane_set.has_bundles(["linux"])
     assert lane_set.DIAGNOSTIC_CALLS.isdisjoint(lane_set.CANDIDATE_CALLS)
 ''',
@@ -19169,7 +19312,7 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
 ''',
     ),
     (
-        r'''    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade", "termux"}
+        r'''    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade", "termux", "windows-store"}
 ''',
         r'''    assert lane_set.CANARY == frozenset(lane_set.NAMES) - {"upgrade"}
 ''',
@@ -19393,7 +19536,7 @@ _BUNDLE_NATIVE_TESTS = "tests/scripts/test_bundle_native.py"
 _BUNDLE_NATIVE_TESTS_MARK = 'def test_desktop_bundles_leave_chromium_to_the_first_use_install('
 _BUNDLE_NATIVE_TESTS_EDITS = (
     (
-        'def test_macos_bundles_leave_chromium_to_the_first_use_install():\n    """The browser tool installs PM\'s pinned Chromium on first use. Shipping it pushed the macOS update\n    ZIP past 1 GiB, which Squirrel.Mac before Electron 44.7 crashes on while downloading."""\n    mac = native._bundle_package_names("darwin-arm64")\n    assert "chromium" not in mac\n    assert {"python", "uv"} <= set(mac)\n    for target in ("win32-x64", "win32-arm64", "linux-x64"):\n        assert "chromium" in native._bundle_package_names(target)',
+        '@pytest.mark.parametrize("target", ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"])\ndef test_macos_and_linux_bundles_leave_chromium_to_the_first_use_install(target):\n    """macOS and Linux bundles leave Chromium to browser.launcher\'s first-use install into the writable store."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)\n\n\n@pytest.mark.parametrize("target", ["win32-x64", "win32-arm64"])\ndef test_windows_bundles_ship_chromium_for_the_signing_pass(target):\n    """Smart App Control blocks PM\'s unsigned Chrome for Testing download, so Windows bundles carry Chromium\n    in the payload store, where the bundle\'s signing pass signs every .exe and .dll."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" in bundled\n    assert {"python", "uv"} <= set(bundled)',
         '@pytest.mark.parametrize("target", [\n    "darwin-arm64",\n    "darwin-x64",\n    "win32-x64",\n    "win32-arm64",\n    "linux-x64",\n    "linux-arm64",\n])\ndef test_desktop_bundles_leave_chromium_to_the_first_use_install(target):\n    """Every desktop bundle leaves Chromium to browser.launcher\'s first-use install into the writable store."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)',
     ),
 )
