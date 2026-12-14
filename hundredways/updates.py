@@ -19805,6 +19805,14 @@ _PICK_RELEASE_TAGS = "scripts/sandbox/pick-release-tags.sh"
 _FORK_BASELINE_MARK = "# NasTech: an update leg has to start from an install this fork can drive."
 _PICK_TAGS_ANCHOR = ('    if not tags:\n'
                      '        raise ValueError("No released baseline tags remain")\n')
+# Upstream retired the empty-tags guard and now rejects a missing floor tag
+# instead (it enumerates origin with ls-remote and sorts by creation date).
+# Both shapes are real upstream files this engine has had to brand: keep the
+# legacy anchor for the recorded fixtures and accept the current guard too,
+# inserting the fork filter just before whichever guard the source ships.
+_PICK_TAGS_ANCHOR_CURRENT = ('    if FLOOR_TAG not in tags:\n'
+                             '        raise ValueError(f"Floor release {FLOOR_TAG} is not on origin")\n')
+_PICK_TAGS_ANCHORS = (_PICK_TAGS_ANCHOR, _PICK_TAGS_ANCHOR_CURRENT)
 _PICK_SHELL_ANCHOR = 'total="${#tags[@]}"\n'
 
 _PICK_TAGS_BASELINES = '''    # NasTech: an update leg has to start from an install this fork can drive.
@@ -19904,14 +19912,17 @@ def _reconcile_fork_release_baselines(dst: str) -> list[str]:
     samples the source project's tags again.
     """
     changed: list[str] = []
-    for rel, anchor, block in ((_PICK_TAGS, _PICK_TAGS_ANCHOR, _PICK_TAGS_BASELINES),
-                               (_PICK_RELEASE_TAGS, _PICK_SHELL_ANCHOR, _PICK_SHELL_BASELINES)):
+    for rel, anchors, block in ((_PICK_TAGS, _PICK_TAGS_ANCHORS, _PICK_TAGS_BASELINES),
+                                (_PICK_RELEASE_TAGS, (_PICK_SHELL_ANCHOR,),
+                                 _PICK_SHELL_BASELINES)):
         text = _sgl_read(dst, rel)
         if text is None or _FORK_BASELINE_MARK in text:
             continue
-        if text.count(anchor) != 1:
+        anchor = next((candidate for candidate in anchors if text.count(candidate) == 1), None)
+        if anchor is None:
             raise ForkReleaseBaselineError(
-                f"{rel} no longer holds exactly one copy of {anchor!r}, the point "
+                f"{rel} no longer holds exactly one copy of any known anchor "
+                f"({', '.join(repr(candidate) for candidate in anchors)}), the point "
                 "_reconcile_fork_release_baselines samples fork-published baselines "
                 "at; re-derive it against the current file, or the release lane goes "
                 "back to sampling tags this fork cannot update from.")
