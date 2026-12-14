@@ -13345,6 +13345,29 @@ _FORK_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("def unreached_registrations(",),
         ("def module_registers_tools(",),
     ),
+    # The fork's release-tag sampler predates upstream's v1.0.0 floor.  Upstream
+    # now demands a ``FLOOR_TAG = "v1.0.0"`` tag on origin and a ``candidate``
+    # parameter that cuts the chronology at the release under test; the fork
+    # has never published a plain ``v1.0.0`` (its semver line is seeded from
+    # upstream's newest stable, so the next fork stable is v1.0.x beyond that),
+    # so upstream's sampler raises "Floor release v1.0.0 is not on origin" on
+    # every fork run.  The fork's own sampler -- ``exclude``, the
+    # ``_UNUPDATABLE_BASELINES`` set, and its ``_fork_baseline`` tree probe --
+    # is the shape this fork can run, so it owns the file whole.  Its test
+    # asserts the fork sampler's own semantics (the candidate's test asserts
+    # upstream's floor), so it moves with it.
+    "scripts/releases/pick_tags.py": (
+        ('FLOOR_TAG = "v1.0.0"', 'candidate: str = ""'),
+        ('exclude: str = ""', "_UNUPDATABLE_BASELINES",
+         "# NasTech: an update leg has to start from an install this fork can drive."),
+        ("FLOOR_TAG",),
+    ),
+    "tests/scripts/test_release_tag_sampling.py": (
+        ("def test_a_claim_samples_only_releases_cut_before_it",),
+        ("def test_sampling_excludes_known_unupdatable_baseline",
+         "def _seed_origin(root, tags=None):"),
+        ("def test_a_claim_samples_only_releases_cut_before_it",),
+    ),
 }
 
 #: The mirror table: the branded upstream side owns these files because the
@@ -13382,6 +13405,22 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
          "def test_snapshot_carries_revision_bytes_regardless_of_builder_eol_config"),
         ("def test_release_version_comes_from_the_release_identity_not_the_checkout",),
         (),
+    ),
+    # Upstream replaced the clock-shaped R6 holder fixture with its own
+    # complete implementation (``_try_lock`` + ``wait_until`` + the PMF-01
+    # ``latest-update.json`` cases), and the fork's older copy only holds the
+    # pre-replacement ``_TIMED_CHECKOUT_HOLDER`` shape.  The fork's test
+    # functions are a strict subset of the candidate's, so the branded text is
+    # the superset; taking the fork's stale fixture back would re-introduce the
+    # clock-driven handshake the fork's own holder rule is designed to leave
+    # alone when upstream's replacement is present.
+    "tests/scripts/desktop_update/test_desktop_update_windows_commit_outcome.py": (
+        ("def test_committed_receipt_survives_intervening_pm_sync_in_latest_json",
+         "HANDOFF_PM_OVERWRITES_LATEST",
+         "from nastech_cli.update_lock import _try_lock"),
+        ('_TIMED_CHECKOUT_HOLDER = """',),
+        ("HANDOFF_PM_OVERWRITES_LATEST",
+         "def test_committed_receipt_survives_intervening_pm_sync_in_latest_json"),
     ),
     # Upstream sharded the desktop-core E2E matrix on its own 8-vCPU runner; the
     # fork's copy predates the sharding and still runs three count-balanced
@@ -13508,6 +13547,15 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
     "tests/scripts/test_bundle_payload.py": (
         "def test_release_version_comes_from_the_release_identity_not_the_checkout",
         "def test_release_version_comes_from_the_release_identity_not_the_checkout",
+    ),
+    "scripts/releases/pick_tags.py": ('FLOOR_TAG = "v1.0.0"', "_UNUPDATABLE_BASELINES"),
+    "tests/scripts/test_release_tag_sampling.py": (
+        "def test_a_claim_samples_only_releases_cut_before_it",
+        "def test_sampling_excludes_known_unupdatable_baseline",
+    ),
+    "tests/scripts/desktop_update/test_desktop_update_windows_commit_outcome.py": (
+        "HANDOFF_PM_OVERWRITES_LATEST",
+        '_TIMED_CHECKOUT_HOLDER = """',
     ),
 }
 
@@ -13774,33 +13822,83 @@ def _dependency_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
     return blocks
 
 
+def _lockfile_section_key_re() -> re.Pattern[str]:
+    """The two-space-indented mapping key a lockfile section entry starts with."""
+    return re.compile(r"^  ('(?:[^']|'')*'|[^:\s][^:]*):")
+
+
+def _lockfile_candidate_section_bodies(
+    lines: list[str], span: tuple[int, int],
+) -> dict[str, str]:
+    """The candidate's own rendered body for each section key it records once.
+
+    Keys the candidate itself repeats with differing content are left out: the
+    candidate cannot arbitrate a difference it does not settle.  Trailing blank
+    separation is ignored, the same way the dedupe pass compares blocks.
+    """
+    key_re = _lockfile_section_key_re()
+    start, end = span
+    bodies: dict[str, str | None] = {}
+    index = start + 1
+    while index < end:
+        line = lines[index]
+        key_match = key_re.match(line.rstrip("\n")) if line.strip() else None
+        if key_match is None:
+            index += 1
+            continue
+        key = key_match.group(1)
+        if key.startswith("'"):
+            key = key[1:-1].replace("''", "'")
+        block_start = index
+        index += 1
+        while index < end:
+            nested = lines[index]
+            if nested.startswith("  ") and not nested.startswith("   "):
+                if key_re.match(nested.rstrip("\n")):
+                    break
+            index += 1
+        comparable = list(lines[block_start:index])
+        while comparable and not comparable[-1].strip():
+            comparable.pop()
+        rendered = "".join(comparable)
+        if key in bodies and bodies[key] != rendered:
+            bodies[key] = None
+        else:
+            bodies[key] = rendered
+    return {key: body for key, body in bodies.items() if body is not None}
+
+
 def _dedupe_identical_lockfile_section_keys(
     lines: list[str], section: str,
+    candidate_bodies: dict[str, str] | None = None,
 ) -> list[str] | None:
-    """Drop repeated identical blocks for the same key in a lock section.
+    """Drop repeated blocks for the same key in a lock section.
 
     Conflicted-hunk resolution at hunk granularity can re-insert unchanged
     blocks a hunk happens to span that are also present outside the hunk
     (git prints unchanged context as part of a conflicted region); pnpm
     rejects any duplicate mapping key even when both copies are byte-for-byte
-    identical.  Repeated keys are dropped only when the repeated block is
-    identical (ignoring trailing blank separation); a key repeated with
-    differing content returns ``None`` so the caller fails closed.
+    identical.  Identical repeats collapse to one copy.  Two differing blocks
+    for one key collapse only when exactly one of them is the candidate's own
+    body for that key (``candidate_bodies``): the hunk replay can place the
+    candidate's record beside a fork-side copy the clean merge kept -- the
+    fork's older snapshot against upstream's manifest bump is the live case --
+    and the candidate's side is the one ``pnpm install --frozen-lockfile``
+    accepts.  Anything else returns ``None`` so the caller fails closed.
     """
     spans = _lockfile_top_level_spans(lines)
     if section not in spans:
         return lines
     start, end = spans[section]
     segment = lines[start + 1:end]
-    key_re = re.compile(r"^  ('(?:[^']|'')*'|[^:\s][^:]*):")
-    out: list[str] = []
-    seen: dict[str, list[str]] = {}
+    key_re = _lockfile_section_key_re()
+    items: list[tuple[str | None, list[str], str]] = []
     index = 0
     while index < len(segment):
         line = segment[index]
         key_match = key_re.match(line.rstrip("\n")) if line.strip() else None
         if key_match is None:
-            out.append(line)
+            items.append((None, [line], ""))
             index += 1
             continue
         key = key_match.group(1)
@@ -13818,13 +13916,34 @@ def _dedupe_identical_lockfile_section_keys(
         comparable = list(block)
         while comparable and not comparable[-1].strip():
             comparable.pop()
-        rendered = "".join(comparable)
-        if key in seen:
-            if rendered == seen[key][0]:
-                continue  # identical repeat; drop it, keep one copy + separator
+        items.append((key, block, "".join(comparable)))
+    keep = [True] * len(items)
+    at: dict[str, int] = {}
+    for position, (key, _block, rendered) in enumerate(items):
+        if key is None:
+            continue
+        if key not in at:
+            at[key] = position
+            continue
+        previous = at[key]
+        previous_rendered = items[previous][2]
+        if rendered == previous_rendered:
+            keep[position] = False  # identical repeat; drop it, keep one copy
+            continue
+        preferred = candidate_bodies.get(key) if candidate_bodies else None
+        if preferred is None:
             return None
-        seen[key] = [rendered]
-        out.extend(block)
+        if rendered == preferred and previous_rendered != preferred:
+            keep[previous] = False
+            at[key] = position
+        elif previous_rendered == preferred and rendered != preferred:
+            keep[position] = False
+        else:
+            return None
+    out: list[str] = []
+    for position, (_key, block, _rendered) in enumerate(items):
+        if keep[position]:
+            out.extend(block)
     return lines[:start + 1] + out + lines[end:]
 
 
@@ -14388,9 +14507,15 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     # which can re-insert a key that also sits outside the hunk; the restore
     # pass above can likewise re-add a key a conflicted hunk already kept.
     # pnpm refuses any duplicate mapping key, so collapse repeated identical
-    # blocks; a repeated key with differing content fails closed.
+    # blocks; a repeated key with differing content collapses only to the
+    # candidate's own body for that key and otherwise fails closed.
+    candidate_bodies = {
+        section: _lockfile_candidate_section_bodies(ours_lines, ours_spans[section])
+        for section in ("packages", "snapshots") if section in ours_spans
+    }
     for section in ("packages", "snapshots"):
-        deduped = _dedupe_identical_lockfile_section_keys(lines, section)
+        deduped = _dedupe_identical_lockfile_section_keys(
+            lines, section, candidate_bodies.get(section))
         if deduped is None:
             return None
         lines = deduped

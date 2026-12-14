@@ -11287,6 +11287,63 @@ def test_identical_duplicate_lockfile_keys_are_collapsed_but_differing_ones_fail
     assert _sync_lockfile_importers_to_manifests(str(tmp_path), differing, differing) is None
 
 
+def test_differing_duplicate_lockfile_key_collapses_to_the_candidates_own_block():
+    """Hunk replay beside a clean-merge fork block: the candidate's own record wins.
+
+    The real collision: upstream's lock carries a ``@playwright/test@1.65.0``
+    snapshot that the fork's lock keeps at 1.64.0, and the replay re-inserts
+    the candidate's record beside the fork's clean-merge copy.  pnpm refuses a
+    duplicate key, and the candidate's manifests pin 1.65.0, so the copy that is
+    exactly the candidate's own body is the one the merge must keep.  A key
+    whose two differing bodies match neither candidate body still fails closed
+    (the test above).
+    """
+    candidate = (
+        "lockfileVersion: '9.0'\n"
+        "\n"
+        "importers:\n"
+        "\n"
+        "packages:\n"
+        "  a@1.0.0:\n"
+        "    resolution: {integrity: sha512-a}\n"
+        "\n"
+        "snapshots:\n"
+        "  a@1.65.0:\n"
+        "    dependencies:\n"
+        "      playwright: 1.65.0\n"
+    )
+    fork = candidate.replace("1.65.0", "1.64.0")
+    # What the merge produced: the fork's copy kept beside the replay's
+    # re-insertion of the candidate's own record.
+    merged = (
+        "lockfileVersion: '9.0'\n"
+        "\n"
+        "importers:\n"
+        "\n"
+        "packages:\n"
+        "  a@1.0.0:\n"
+        "    resolution: {integrity: sha512-a}\n"
+        "\n"
+        "snapshots:\n"
+        "  a@1.65.0:\n"
+        "    dependencies:\n"
+        "      playwright: 1.64.0\n"
+        "\n"
+        "  a@1.65.0:\n"
+        "    dependencies:\n"
+        "      playwright: 1.65.0\n"
+    )
+    result = _sync_lockfile_importers_to_manifests(".", merged, candidate)
+    assert result is not None
+    snapshots = result.split("snapshots:\n", 1)[1]
+    assert snapshots.count("a@1.65.0:") == 1
+    assert "playwright: 1.65.0" in snapshots
+    assert "playwright: 1.64.0" not in snapshots
+    # with the fork as the "candidate" neither body is its own: there is no
+    # third answer to invent, so the differing duplicate fails closed
+    assert _sync_lockfile_importers_to_manifests(".", merged, fork) is None
+
+
 def test_npmrc_min_release_age_exclude_brands_scoped_package_value(tmp_path):
     """Comment-locked .npmrc keeps directives byte-identical except a scoped
     package name in min-release-age-exclude[] that would otherwise leak
@@ -14471,6 +14528,65 @@ def test_native_collision_keeps_branded_expanded_first_use_set():
         "left_out = _FIRST_USE_TOOLS\n"
     )
     assert updates._resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == ours
+
+
+def test_fork_owns_the_release_tag_sampler_because_upstreams_floor_tag_is_absent():
+    """Upstream's sampler raises on this fork: ``v1.0.0`` is not on fork origin.
+
+    The fork's semver line is seeded from upstream's newest stable, so it has no
+    plain ``v1.0.0`` tag and never will; upstream's ``FLOOR_TAG = "v1.0.0"``
+    check would fail every release-tag sample.  The fork's sampler -- its
+    ``exclude`` parameter, ``_UNUPDATABLE_BASELINES`` and ``_fork_baseline``
+    tree probe -- is therefore the answer, and its test moves with it.
+    """
+    rel = "scripts/releases/pick_tags.py"
+    ours = 'FLOOR_TAG = "v1.0.0"\n\ndef pick_tags(repo, count, candidate: str = ""):\n    pass\n'
+    theirs = (
+        "_UNUPDATABLE_BASELINES = frozenset({\"v2026.8.11\"})\n"
+        "def pick_tags(repo, count, exclude: str = \"\"):\n"
+        "    # NasTech: an update leg has to start from an install this fork can drive.\n"
+        "    pass\n"
+    )
+    assert updates._resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == theirs
+
+    test_rel = "tests/scripts/test_release_tag_sampling.py"
+    ours_test = (
+        "def test_sampling_reads_origin_not_local_tags():\n    pass\n"
+        "def test_a_claim_samples_only_releases_cut_before_it():\n    pass\n"
+    )
+    theirs_test = (
+        "def test_sampling_reads_origin_not_local_tags():\n    pass\n"
+        "def test_sampling_excludes_known_unupdatable_baseline():\n    pass\n"
+        "def _seed_origin(root, tags=None):\n    pass\n"
+    )
+    assert updates._resolve_owned_plane_whole_file(
+        ours_test, theirs_test, test_rel, ".", BrandingRules()) == theirs_test
+
+
+def test_upstream_owns_the_windows_commit_outcome_test_it_rebuilt():
+    """Upstream's complete R6/PMF-01 rewrite supersedes the fork's older fixture.
+
+    The fork's copy only carries ``_TIMED_CHECKOUT_HOLDER``; upstream replaced
+    it with ``_try_lock`` + ``wait_until`` and added the PMF-01 receipt cases.
+    The fork's test functions are a strict subset of the candidate's, so the
+    branded text is the superset and must win the collision.
+    """
+    rel = "tests/scripts/desktop_update/test_desktop_update_windows_commit_outcome.py"
+    ours = (
+        "from nastech_cli.update_lock import _try_lock\n"
+        "HANDOFF_PM_OVERWRITES_LATEST\n"
+        "def test_committed_receipt_survives_intervening_pm_sync_in_latest_json():\n    pass\n"
+        "def test_result_finished_at_is_stamped_after_the_r6_release_wait():\n    pass\n"
+    )
+    theirs = (
+        '_TIMED_CHECKOUT_HOLDER = """\npass\n"""\n'
+        "def test_result_finished_at_is_stamped_after_the_r6_release_wait():\n    pass\n"
+    )
+    assert updates._resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == ours
+    # a candidate that lost the fork's remaining test function does not win
+    ours_missing = ours.replace("def test_result_finished_at_is_stamped_after_the_r6_release_wait():\n    pass\n", "")
+    assert updates._resolve_owned_plane_whole_file(
+        ours_missing, theirs, rel, ".", BrandingRules()) is False
 
 
 def test_waiver_collision_keeps_branded_packaged_bundle_name():
