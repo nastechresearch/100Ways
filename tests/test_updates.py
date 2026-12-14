@@ -14209,32 +14209,45 @@ def test_r2_multipart_collision_keeps_the_branded_upstream_download(tmp_path):
 
 
 def test_e2e_desktop_core_collision_keeps_the_branded_sharded_shape(tmp_path):
-    """The fork's unsharded timeout-30 copy must not drop upstream's shard matrix."""
+    """The fork's unsharded copy must not drop upstream's spec-walled shard matrix.
+
+    The branded side is upstream's current matrix: ten shards balanced by
+    ``scripts/ci/playwright_shards.py``.  It used to be pinned here as a
+    ``timeout-minutes: 40`` hang bound, which upstream never shipped on this job
+    (it pins 30) and which the fork's own copy carried -- so the guard rejected
+    the candidate it exists to protect.  ``playwright_shards.py`` is the shape
+    only upstream has, which is what makes it the discriminator.
+    """
     rel = ".github/workflows/e2e-desktop-core.yml"
     base = (
         "  core:\n"
         "    name: Desktop core E2E (Linux)\n"
-        "    timeout-minutes: 40\n"
+        "    timeout-minutes: 30\n"
     )
     upstream = (
         "  core:\n"
         "    name: Desktop core E2E (Linux, ${{ matrix.shard }}/${{ strategy.job-total }})\n"
-        "    timeout-minutes: 40\n"
+        "    timeout-minutes: 30\n"
         "    strategy:\n"
         "      matrix:\n"
-        "        shard: [1, 2, 3]\n"
+        "        # Balanced by the committed spec walls (scripts/ci/playwright_shards.py).\n"
+        "        shard: ${{ fromJSON(inputs.specs != '' && '[1]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}\n"
     )
     fork = (
         "  core:\n"
         "    name: Desktop core E2E (Linux)\n"
         "    timeout-minutes: 30\n"
+        "    strategy:\n"
+        "      fail-fast: false\n"
+        "      matrix:\n"
+        "        shard: [1, 2, 3]\n"
     )
     assert _merge_fork_edits(base, upstream, fork)[1] is True
     dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
     reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
     text = (Path(dst) / rel).read_text()
     assert text == upstream
-    assert "matrix.shard" in text and "timeout-minutes: 40" in text
+    assert "matrix.shard" in text and "playwright_shards.py" in text
 
 
 def test_native_collision_keeps_branded_expanded_first_use_set():
