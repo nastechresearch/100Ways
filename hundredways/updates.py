@@ -17636,6 +17636,18 @@ class UpdateManager:
             except Exception as exc:
                 stages.append(StageResult(name, "fail", f"{detail} {exc}", int((time.time() - start) * 1000)))
                 print(f"[stage:fail] {name}: {exc}", flush=True)
+                # Make the failure readable without the job log.  A failing
+                # stage exits the pipeline non-zero, and the only other signal
+                # a reader gets is "process completed with exit code 1": the
+                # job log lives behind a signed URL that has failed to
+                # download for the whole of this triage.  A workflow command is
+                # part of the check run itself, so the reason survives even
+                # when no annotation is emitted by a later step.  One line per
+                # exception message, because a workflow command ends at the
+                # newline and a truncated reason is worse than a terse one.
+                reason = " ".join(str(exc).split()) or type(exc).__name__
+                print(f"::error title=update {name} stage failed::"
+                      f"{name}: {reason}"[:4000], flush=True)
                 return None
 
         number = next_update_number(self.updates_dir)

@@ -10597,6 +10597,29 @@ def test_the_probe_refuses_an_ancestor_whose_merge_would_drop_a_side(tmp_path):
     assert updates._fork_sync_point(hermes, rel, ours, theirs, "", rules.transform_text, real)
 
 
+def test_a_failed_stage_names_itself_in_the_check_run(tmp_path, capsys, monkeypatch):
+    """A failing stage must be readable without the job log.
+
+    The pipeline exits non-zero and every later step is skipped, so the only
+    signal a reader gets from the check run is "process completed with exit
+    code 1".  The job log is a signed blob URL that has failed to download for
+    a whole triage session, so the reason has to be emitted as a workflow
+    command -- part of the check run itself, not of the log.
+    """
+    monkeypatch.setattr(updates, "pull_hermes", lambda *_a, **_k: (_ for _ in ()).throw(
+        RuntimeError("upstream clone failed:\n  line two\n\n  line four")))
+    (tmp_path / "updates").mkdir()
+
+    updates.UpdateManager(updates_dir=str(tmp_path / "updates")).run()
+
+    out = capsys.readouterr().out
+    assert "::error title=update pull stage failed::" in out
+    # A workflow command ends at the newline, so the reason is one flat line.
+    line = next(l for l in out.splitlines() if l.startswith("::error title=update pull"))
+    assert "line two line four" in line
+    assert len(line.splitlines()) == 1
+
+
 def _upstream_sha_of(hermes: str, rel: str) -> str:
     """The commit in the fake upstream whose tree first wrote ``rel``."""
     proc = subprocess.run(["git", "-C", hermes, "log", "--format=%H", "--diff-filter=A",
