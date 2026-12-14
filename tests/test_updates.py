@@ -1315,6 +1315,30 @@ def _desktop_release_legs_tree(tmp_path):
     return candidate, path
 
 
+def test_every_moved_leg_anchor_belongs_to_its_own_table_entry():
+    """A moved anchor must not be another entry's hunk wearing a different key.
+
+    The macOS recorder's moved shapes were once keyed on the darwin *receipt*
+    guard too.  Sequential application hid it: entry #6 rewrote the recorder
+    first, so entry #7 found the recorder's post-image and skipped its own
+    guard, shipping a receipt for a leg that wrote no rows.  The mapping is
+    data, so it can be checked as data.
+    """
+    for old, new in _BUNDLED_WORKFLOW_EDITS:
+        for moved_old, moved_new in _BUNDLED_MOVED_LEG_EDITS.get(old, ()):
+            assert moved_new != new, (
+                "a moved variant duplicates its own entry's post-image")
+            for other_old, other_new in _BUNDLED_WORKFLOW_EDITS:
+                if other_old is old:
+                    continue
+                assert moved_new != other_new, (
+                    f"entry {old.splitlines()[0]!r} carries another entry's "
+                    f"post-image as a moved variant")
+                for _o, other_moved_new in _BUNDLED_MOVED_LEG_EDITS.get(other_old, ()):
+                    assert moved_new != other_moved_new, (
+                        "two table entries claim the same moved post-image")
+
+
 def test_desktop_release_leg_guards_write_the_merged_workflow(tmp_path):
     """Three fork PRs edit one upstream-owned workflow, so the rule has to be their union.
 
@@ -1428,8 +1452,25 @@ def test_desktop_release_leg_guards_stops_when_the_workflow_moves(tmp_path):
     path.write_text("name: Desktop bundled release\njobs:\n  validate:\n    runs-on: ubuntu-latest\n",
                     encoding="utf-8")
 
-    with pytest.raises(DesktopReleaseLegAnchorError, match="nor "):
+    # Neither the entry markers nor the post-images: no leg of this rule lives
+    # here, so writing nothing would ship a release workflow the fork's guards
+    # never reached.
+    with pytest.raises(DesktopReleaseLegAnchorError, match="release-leg shapes|nor "):
         _reconcile_desktop_release_leg_guards(str(candidate))
+
+
+def test_desktop_release_leg_guards_are_idempotent_on_their_own_output(tmp_path):
+    """A second pass over a workflow this rule already rewrote changes nothing.
+
+    ``conformance`` rebuilds the expected tree and reconciles it again, so a
+    guard keyed only on "some pre-image is still present" would either skip the
+    table and leave the file half-applied or fail closed on work it did itself.
+    """
+    candidate, path = _desktop_release_legs_tree(tmp_path)
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == [_BUNDLED_WORKFLOW_REL]
+    once = path.read_text(encoding="utf-8")
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
+    assert path.read_text(encoding="utf-8") == once
 
 
 def test_desktop_release_leg_guards_ignore_a_tree_without_the_workflow(tmp_path):
@@ -10278,6 +10319,21 @@ _MERGE_UPSTREAM_TIP = _MERGE_UPSTREAM_BASE.replace(
     '    print("promoting", channel)\n    _touch(channel)\n',
 )
 
+# A third upstream revision, between the fork's sync and the recorded tip: it
+# reworks publish() so the recorded tip's own rewrite of that region is not the
+# only thing between them.  A fork on this revision and a candidate branded
+# from the tip disagree on two regions, which is what a stale baseline looks
+# like from inside the merge.
+_MERGE_UPSTREAM_MIDDLE = _MERGE_UPSTREAM_BASE.replace(
+    'def publish(tag: str) -> str:\n'
+    '    url = f"{FEED}/{tag}/nastech-agent.deb"\n'
+    '    return url\n',
+    'def publish(tag: str, *, verify: bool = True) -> str:\n'
+    '    url = f"{FEED}/{tag}/nastech-agent.deb"\n'
+    '    if verify:\n        _check(url)\n'
+    '    return url\n',
+)
+
 # The fork moved the feed onto GitHub releases -- the fix PR #211 landed.
 _MERGE_FORK = _MERGE_UPSTREAM_BASE.replace(
     'FEED = "https://cdn.example.test/feed"',
@@ -10458,6 +10514,151 @@ def test_the_replay_reads_the_factory_baseline_when_the_fork_has_no_manifest(tmp
     assert unresolved == []
     assert "github.com/nastechresearch/nastech-agent/releases/download" in text
     assert "dry_run: bool = False" in text
+
+
+def _stale_baseline_tree(tmp_path, fork_extra="", tip_text=None,
+                         rel="scripts/releases/stable.py"):
+    """A fork that merged an *older* update than the factory recorded.
+
+    Upstream writes three revisions of the file.  The fork carries the branded
+    text of the middle one (plus ``fork_extra``, its own edit) while
+    ``state/baseline.json`` already names the tip -- exactly what an open
+    branded-update PR produces.  Returns ``(dst, fork, hermes)``.
+    """
+    from hundredways.updates import BrandingRules
+
+    rules = BrandingRules()
+    hermes = tmp_path / "hermes-agent"
+    hermes.mkdir()
+    subprocess.run(["git", "init", "-q", str(hermes)], check=True)
+    subprocess.run(["git", "-C", str(hermes), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(hermes), "config", "user.name", "t"], check=True)
+    hermes = str(hermes)
+    commit(hermes, {rel: _MERGE_UPSTREAM_BASE}, "upstream writes the feed")
+    middle = commit(hermes, {rel: _MERGE_UPSTREAM_MIDDLE}, "upstream adds verify")
+    tip_text = _MERGE_UPSTREAM_TIP if tip_text is None else tip_text
+    tip = commit(hermes, {rel: tip_text}, "upstream reworks promote()")
+
+    parts = Path(rel).parts
+    dst = tmp_path / "branded"
+    dst.joinpath(*parts[:-1]).mkdir(parents=True)
+    (dst.joinpath(*parts)).write_text(rules.transform_text(tip_text))
+
+    fork = tmp_path / "nastech-agent"
+    fork.joinpath(*parts[:-1]).mkdir(parents=True)
+    (fork.joinpath(*parts)).write_text(rules.transform_text(_MERGE_UPSTREAM_MIDDLE) + fork_extra)
+    (fork / "manifest.json").write_text(json.dumps({"upstream_sha": tip}))
+    assert middle != tip
+    return str(dst), str(fork), hermes
+
+
+#: A fork-only edit that survives every upstream revision of this fixture.
+_FORK_EXTRA = """
+
+def _mirror(url: str) -> str:
+    return url.replace("cdn.example.test", "github.com/nastechresearch")
+"""
+
+
+def test_the_declared_baseline_is_checked_against_the_fork_before_it_is_trusted(tmp_path):
+    """A recorded baseline the fork never merged must not invent fork edits.
+
+    ``state/baseline.json`` names the tip the last *published* update branded,
+    but the fork only carries what a maintainer merged.  Replaying against the
+    recorded tip makes upstream's own edits look like the fork's, so the merge
+    either collides with the real ones or drops the fork's edit to make the
+    change fit -- and the candidate fails closed on a path the fork's PR never
+    touched.  nastech-agent #280 was open when 7847a8e6 was recorded and eleven
+    paths failed that way.  The replay derives the sync point from the fork's
+    own bytes and unions both sides instead.
+    """
+    dst, fork, hermes = _stale_baseline_tree(tmp_path, _FORK_EXTRA)
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+
+    text = (Path(dst) / "scripts" / "releases" / "stable.py").read_text()
+    assert unresolved == []
+    assert fixed == ["scripts/releases/stable.py"]
+    # Upstream's newer work and the fork's own edit both land.
+    assert "dry_run: bool = False" in text
+    assert "def _mirror(" in text
+
+
+def test_a_shallow_upstream_clone_refuses_to_derive_a_sync_point(tmp_path, monkeypatch):
+    """No derivable history means no derived baseline.
+
+    The pipeline can run against a shallow clone.  A truncated ``git log``
+    answers "nothing older than the graft" -- and that answer would license
+    merging against whichever revision it happens to list first.  The probe
+    must refuse to answer rather than guess.
+    """
+    dst, fork, hermes = _stale_baseline_tree(tmp_path, _FORK_EXTRA)
+    rel = "scripts/releases/stable.py"
+    rules = updates.BrandingRules()
+    ours = Path(dst, *Path(rel).parts).read_text()
+    theirs = Path(fork, *Path(rel).parts).read_text()
+    args = (hermes, rel, ours, theirs, "",
+            rules.transform_text,
+            lambda base, mine, other: updates._candidate_merge(
+                base, mine, other, rel, hermes, rules))
+    assert updates._fork_sync_point(*args) is not None
+    monkeypatch.setattr(updates, "_is_shallow_clone", lambda _repo: True)
+    assert updates._fork_sync_point(*args) is None
+
+
+def test_the_probe_refuses_an_ancestor_whose_merge_would_drop_a_side(tmp_path):
+    """The probe only accepts a base whose merge keeps every line either side needs.
+
+    That guard is what makes the derivation safe rather than merely convenient:
+    a base that reconciles by silently deleting upstream's fix (or the fork's)
+    is exactly the hybrid a collision exists to prevent, so it must not be
+    returned -- ``None`` leaves the caller fail-closed.
+    """
+    rel = "scripts/releases/publish_probe.py"
+    dst, fork, hermes = _stale_baseline_tree(tmp_path, rel=rel)
+    rules = updates.BrandingRules()
+    ours = Path(dst, *Path(rel).parts).read_text()
+    fork_path = Path(fork, *Path(rel).parts)
+    fork_path.write_text(fork_path.read_text() + _FORK_EXTRA)
+    theirs = fork_path.read_text()
+
+    # An ancestor disagreeing with both sides: the merge cannot keep both.
+    def lossy(base, mine, other):
+        return None
+
+    args = (hermes, rel, ours, theirs, "",
+            rules.transform_text, lossy)
+    assert updates._fork_sync_point(*args) is None
+
+    # With the real merge the same inputs do find a base: the fork's copy is
+    # literally branded upstream text, so one revision answers exactly.
+    real = lambda base, mine, other: updates._candidate_merge(  # noqa: E731
+        base, mine, other, rel, hermes, rules)
+    assert updates._fork_sync_point(hermes, rel, ours, theirs, "", rules.transform_text, real)
+
+
+def test_a_failed_stage_names_itself_in_the_check_run(tmp_path, capsys, monkeypatch):
+    """A failing stage must be readable without the job log.
+
+    The pipeline exits non-zero and every later step is skipped, so the only
+    signal a reader gets from the check run is "process completed with exit
+    code 1".  The job log is a signed blob URL that has failed to download for
+    a whole triage session, so the reason has to be emitted as a workflow
+    command -- part of the check run itself, not of the log.
+    """
+    monkeypatch.setattr(updates, "pull_hermes", lambda *_a, **_k: (_ for _ in ()).throw(
+        RuntimeError("upstream clone failed:\n  line two\n\n  line four")))
+    (tmp_path / "updates").mkdir()
+
+    updates.UpdateManager(updates_dir=str(tmp_path / "updates")).run()
+
+    out = capsys.readouterr().out
+    assert "::error title=update pull stage failed::" in out
+    # A workflow command ends at the newline, so the reason is one flat line.
+    line = next(l for l in out.splitlines() if l.startswith("::error title=update pull"))
+    assert "line two line four" in line
+    assert len(line.splitlines()) == 1
 
 
 def _upstream_sha_of(hermes: str, rel: str) -> str:
@@ -11084,6 +11285,63 @@ def test_identical_duplicate_lockfile_keys_are_collapsed_but_differing_ones_fail
     differing = "".join(differing_lines)
     assert differing != rendered
     assert _sync_lockfile_importers_to_manifests(str(tmp_path), differing, differing) is None
+
+
+def test_differing_duplicate_lockfile_key_collapses_to_the_candidates_own_block():
+    """Hunk replay beside a clean-merge fork block: the candidate's own record wins.
+
+    The real collision: upstream's lock carries a ``@playwright/test@1.65.0``
+    snapshot that the fork's lock keeps at 1.64.0, and the replay re-inserts
+    the candidate's record beside the fork's clean-merge copy.  pnpm refuses a
+    duplicate key, and the candidate's manifests pin 1.65.0, so the copy that is
+    exactly the candidate's own body is the one the merge must keep.  A key
+    whose two differing bodies match neither candidate body still fails closed
+    (the test above).
+    """
+    candidate = (
+        "lockfileVersion: '9.0'\n"
+        "\n"
+        "importers:\n"
+        "\n"
+        "packages:\n"
+        "  a@1.0.0:\n"
+        "    resolution: {integrity: sha512-a}\n"
+        "\n"
+        "snapshots:\n"
+        "  a@1.65.0:\n"
+        "    dependencies:\n"
+        "      playwright: 1.65.0\n"
+    )
+    fork = candidate.replace("1.65.0", "1.64.0")
+    # What the merge produced: the fork's copy kept beside the replay's
+    # re-insertion of the candidate's own record.
+    merged = (
+        "lockfileVersion: '9.0'\n"
+        "\n"
+        "importers:\n"
+        "\n"
+        "packages:\n"
+        "  a@1.0.0:\n"
+        "    resolution: {integrity: sha512-a}\n"
+        "\n"
+        "snapshots:\n"
+        "  a@1.65.0:\n"
+        "    dependencies:\n"
+        "      playwright: 1.64.0\n"
+        "\n"
+        "  a@1.65.0:\n"
+        "    dependencies:\n"
+        "      playwright: 1.65.0\n"
+    )
+    result = _sync_lockfile_importers_to_manifests(".", merged, candidate)
+    assert result is not None
+    snapshots = result.split("snapshots:\n", 1)[1]
+    assert snapshots.count("a@1.65.0:") == 1
+    assert "playwright: 1.65.0" in snapshots
+    assert "playwright: 1.64.0" not in snapshots
+    # with the fork as the "candidate" neither body is its own: there is no
+    # third answer to invent, so the differing duplicate fails closed
+    assert _sync_lockfile_importers_to_manifests(".", merged, fork) is None
 
 
 def test_npmrc_min_release_age_exclude_brands_scoped_package_value(tmp_path):
@@ -14209,32 +14467,45 @@ def test_r2_multipart_collision_keeps_the_branded_upstream_download(tmp_path):
 
 
 def test_e2e_desktop_core_collision_keeps_the_branded_sharded_shape(tmp_path):
-    """The fork's unsharded timeout-30 copy must not drop upstream's shard matrix."""
+    """The fork's unsharded copy must not drop upstream's spec-walled shard matrix.
+
+    The branded side is upstream's current matrix: ten shards balanced by
+    ``scripts/ci/playwright_shards.py``.  It used to be pinned here as a
+    ``timeout-minutes: 40`` hang bound, which upstream never shipped on this job
+    (it pins 30) and which the fork's own copy carried -- so the guard rejected
+    the candidate it exists to protect.  ``playwright_shards.py`` is the shape
+    only upstream has, which is what makes it the discriminator.
+    """
     rel = ".github/workflows/e2e-desktop-core.yml"
     base = (
         "  core:\n"
         "    name: Desktop core E2E (Linux)\n"
-        "    timeout-minutes: 40\n"
+        "    timeout-minutes: 30\n"
     )
     upstream = (
         "  core:\n"
         "    name: Desktop core E2E (Linux, ${{ matrix.shard }}/${{ strategy.job-total }})\n"
-        "    timeout-minutes: 40\n"
+        "    timeout-minutes: 30\n"
         "    strategy:\n"
         "      matrix:\n"
-        "        shard: [1, 2, 3]\n"
+        "        # Balanced by the committed spec walls (scripts/ci/playwright_shards.py).\n"
+        "        shard: ${{ fromJSON(inputs.specs != '' && '[1]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}\n"
     )
     fork = (
         "  core:\n"
         "    name: Desktop core E2E (Linux)\n"
         "    timeout-minutes: 30\n"
+        "    strategy:\n"
+        "      fail-fast: false\n"
+        "      matrix:\n"
+        "        shard: [1, 2, 3]\n"
     )
     assert _merge_fork_edits(base, upstream, fork)[1] is True
     dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
     reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
     text = (Path(dst) / rel).read_text()
     assert text == upstream
-    assert "matrix.shard" in text and "timeout-minutes: 40" in text
+    assert "matrix.shard" in text and "playwright_shards.py" in text
 
 
 def test_native_collision_keeps_branded_expanded_first_use_set():
@@ -14257,6 +14528,65 @@ def test_native_collision_keeps_branded_expanded_first_use_set():
         "left_out = _FIRST_USE_TOOLS\n"
     )
     assert updates._resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == ours
+
+
+def test_fork_owns_the_release_tag_sampler_because_upstreams_floor_tag_is_absent():
+    """Upstream's sampler raises on this fork: ``v1.0.0`` is not on fork origin.
+
+    The fork's semver line is seeded from upstream's newest stable, so it has no
+    plain ``v1.0.0`` tag and never will; upstream's ``FLOOR_TAG = "v1.0.0"``
+    check would fail every release-tag sample.  The fork's sampler -- its
+    ``exclude`` parameter, ``_UNUPDATABLE_BASELINES`` and ``_fork_baseline``
+    tree probe -- is therefore the answer, and its test moves with it.
+    """
+    rel = "scripts/releases/pick_tags.py"
+    ours = 'FLOOR_TAG = "v1.0.0"\n\ndef pick_tags(repo, count, candidate: str = ""):\n    pass\n'
+    theirs = (
+        "_UNUPDATABLE_BASELINES = frozenset({\"v2026.8.11\"})\n"
+        "def pick_tags(repo, count, exclude: str = \"\"):\n"
+        "    # NasTech: an update leg has to start from an install this fork can drive.\n"
+        "    pass\n"
+    )
+    assert updates._resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == theirs
+
+    test_rel = "tests/scripts/test_release_tag_sampling.py"
+    ours_test = (
+        "def test_sampling_reads_origin_not_local_tags():\n    pass\n"
+        "def test_a_claim_samples_only_releases_cut_before_it():\n    pass\n"
+    )
+    theirs_test = (
+        "def test_sampling_reads_origin_not_local_tags():\n    pass\n"
+        "def test_sampling_excludes_known_unupdatable_baseline():\n    pass\n"
+        "def _seed_origin(root, tags=None):\n    pass\n"
+    )
+    assert updates._resolve_owned_plane_whole_file(
+        ours_test, theirs_test, test_rel, ".", BrandingRules()) == theirs_test
+
+
+def test_upstream_owns_the_windows_commit_outcome_test_it_rebuilt():
+    """Upstream's complete R6/PMF-01 rewrite supersedes the fork's older fixture.
+
+    The fork's copy only carries ``_TIMED_CHECKOUT_HOLDER``; upstream replaced
+    it with ``_try_lock`` + ``wait_until`` and added the PMF-01 receipt cases.
+    The fork's test functions are a strict subset of the candidate's, so the
+    branded text is the superset and must win the collision.
+    """
+    rel = "tests/scripts/desktop_update/test_desktop_update_windows_commit_outcome.py"
+    ours = (
+        "from nastech_cli.update_lock import _try_lock\n"
+        "HANDOFF_PM_OVERWRITES_LATEST\n"
+        "def test_committed_receipt_survives_intervening_pm_sync_in_latest_json():\n    pass\n"
+        "def test_result_finished_at_is_stamped_after_the_r6_release_wait():\n    pass\n"
+    )
+    theirs = (
+        '_TIMED_CHECKOUT_HOLDER = """\npass\n"""\n'
+        "def test_result_finished_at_is_stamped_after_the_r6_release_wait():\n    pass\n"
+    )
+    assert updates._resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == ours
+    # a candidate that lost the fork's remaining test function does not win
+    ours_missing = ours.replace("def test_result_finished_at_is_stamped_after_the_r6_release_wait():\n    pass\n", "")
+    assert updates._resolve_owned_plane_whole_file(
+        ours_missing, theirs, rel, ".", BrandingRules()) is False
 
 
 def test_waiver_collision_keeps_branded_packaged_bundle_name():
