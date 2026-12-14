@@ -14268,6 +14268,43 @@ def test_waiver_collision_keeps_branded_packaged_bundle_name():
         ours, theirs, rel, BrandingRules()) == ours
 
 
+def test_smoke_workflow_collision_keeps_branded_single_job_shape():
+    """Upstream collapsed the smoke workflow to one job; the fork's multi-job
+    copy (anchors &smoke-env/*smoke-steps) must not hybridize onto it.
+
+    Fork-preferred hunks produced a file with two `jobs:` keys and dangling
+    aliases in the PR #280 candidate; the branded single-job shape (with the
+    handoff table's env pins already applied candidate-side) owns the file.
+    """
+    rel = ".github/workflows/desktop-bundle-smoke.yml"
+    ours = (
+        "env:\n"
+        "  RELEASE_CHANNEL_STORE: github\n"
+        "  RELEASE_HANDOFF_STORE: github\n"
+        "jobs:\n"
+        "  smoke:\n"
+        "    env:\n"
+        "      GH_TOKEN: ${{ github.token }}\n"
+        "      PLATFORM: ${{ inputs.platform }}\n"
+        "    steps:\n"
+        "      - id: validate-target\n"
+        "        run: echo ok\n"
+    )
+    theirs = (
+        "jobs:\n"
+        "  validate:\n"
+        "    steps: []\n"
+        "  macos:\n"
+        "    env: &smoke-env\n"
+        "      GH_TOKEN: ${{ github.token }}\n"
+        "    steps: &smoke-steps\n"
+        "      - run: echo fork\n"
+        "  windows:\n"
+        "    steps: *smoke-steps\n"
+    )
+    assert _resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == ours
+
+
 def test_r2_collision_keeps_branded_and_reapplies_fork_deltas(tmp_path):
     """The branded download plane wins; the fork transport layer rides again after it."""
     rel = "scripts/releases/r2.py"
