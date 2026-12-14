@@ -1428,8 +1428,25 @@ def test_desktop_release_leg_guards_stops_when_the_workflow_moves(tmp_path):
     path.write_text("name: Desktop bundled release\njobs:\n  validate:\n    runs-on: ubuntu-latest\n",
                     encoding="utf-8")
 
-    with pytest.raises(DesktopReleaseLegAnchorError, match="nor "):
+    # Neither the entry markers nor the post-images: no leg of this rule lives
+    # here, so writing nothing would ship a release workflow the fork's guards
+    # never reached.
+    with pytest.raises(DesktopReleaseLegAnchorError, match="release-leg shapes|nor "):
         _reconcile_desktop_release_leg_guards(str(candidate))
+
+
+def test_desktop_release_leg_guards_are_idempotent_on_their_own_output(tmp_path):
+    """A second pass over a workflow this rule already rewrote changes nothing.
+
+    ``conformance`` rebuilds the expected tree and reconciles it again, so a
+    guard keyed only on "some pre-image is still present" would either skip the
+    table and leave the file half-applied or fail closed on work it did itself.
+    """
+    candidate, path = _desktop_release_legs_tree(tmp_path)
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == [_BUNDLED_WORKFLOW_REL]
+    once = path.read_text(encoding="utf-8")
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
+    assert path.read_text(encoding="utf-8") == once
 
 
 def test_desktop_release_leg_guards_ignore_a_tree_without_the_workflow(tmp_path):

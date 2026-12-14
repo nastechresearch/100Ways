@@ -6658,22 +6658,31 @@ def _reconcile_desktop_release_leg_guards(dst: str) -> list[str]:
     if text is None:
         return []
     updated = text
-    if any(old in updated for old, _ in _BUNDLED_WORKFLOW_EDITS):
-        for old, new in _BUNDLED_WORKFLOW_EDITS:
-            variants = ((old, new),) + _BUNDLED_MOVED_LEG_EDITS.get(old, ())
-            if any(replacement in updated for _, replacement in variants):
-                continue
-            matches = [(before, after) for before, after in variants if before in updated]
-            if len(matches) != 1 or updated.count(matches[0][0]) != 1:
-                raise DesktopReleaseLegAnchorError(
-                    f"{rel} carries part of the release-leg shapes this rule rewrites but not all "
-                    "of them. Upstream moved the legs: re-derive the table from its current text. "
-                    "Do not drop the rule to get a green sync -- a half-applied workflow stages "
-                    "bytes no receipt describes and points the channel reader at a store the "
-                    "publisher never wrote."
-                )
-            before, after = matches[0]
-            updated = updated.replace(before, after, 1)
+    # This rule has to be idempotent on its own output.  The pipeline reconciles
+    # once, but `conformance` rebuilds the expected tree and reconciles that too,
+    # and a workflow already carrying the fork's legs reaches this point with no
+    # `old` anywhere -- so a guard keyed only on "some old text is present"
+    # either skips the table (leaving the file half-applied) or fails closed on
+    # work it did itself.  Decide per entry instead: every edit must be
+    # *resolved* -- either its post-image is already there, or exactly one
+    # pre-image is -- and anything else is still the fail-closed anchor error.
+    pending = []
+    for old, new in _BUNDLED_WORKFLOW_EDITS:
+        variants = ((old, new),) + _BUNDLED_MOVED_LEG_EDITS.get(old, ())
+        if any(replacement in updated for _, replacement in variants):
+            continue
+        matches = [(before, after) for before, after in variants if before in updated]
+        if len(matches) != 1 or updated.count(matches[0][0]) != 1:
+            raise DesktopReleaseLegAnchorError(
+                f"{rel} carries part of the release-leg shapes this rule rewrites but not all "
+                "of them. Upstream moved the legs: re-derive the table from its current text. "
+                "Do not drop the rule to get a green sync -- a half-applied workflow stages "
+                "bytes no receipt describes and points the channel reader at a store the "
+                "publisher never wrote."
+            )
+        pending.append(matches[0])
+    for before, after in pending:
+        updated = updated.replace(before, after, 1)
     missing = [label for label, marker in _BUNDLED_LEG_MARKERS if marker not in updated]
     if missing:
         raise DesktopReleaseLegAnchorError(
