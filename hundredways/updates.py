@@ -13075,6 +13075,13 @@ _FORK_MERGE_PREFIXES = (
 )
 
 
+#: How many upstream revisions of one path the sync-point probe reads before it
+#: gives up and leaves the path fail-closed.  A fork that is many merges behind
+#: needs more reads; a bound keeps one stale file from costing a full history
+#: walk, since the probe stops at the first commit that reconciles losslessly.
+_FORK_SYNC_SCAN_LIMIT = 400
+
+
 class ForkDivergenceMergeError(ValueError):
     """The fork and upstream changed the same release-plane region differently.
 
@@ -14926,6 +14933,99 @@ def _upstream_text_at(upstream_src: str, commit: str, rel: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def _upstream_commits_touching(upstream_src: str, tip: str, rel: str,
+                               limit: int = _FORK_SYNC_SCAN_LIMIT) -> list[str]:
+    """Upstream commits that changed ``rel``, oldest first, up to ``tip``."""
+    if not upstream_src or not tip:
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", upstream_src, "log", "--format=%H", "--reverse",
+             f"--max-count={limit}", tip, "--", rel],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return []
+    if proc.returncode:
+        return []
+    return [line for line in proc.stdout.split() if line]
+
+
+def _fork_sync_point(
+    upstream_src: str,
+    rel: str,
+    ours: str,
+    theirs: str,
+    declared: str,
+    brand,
+    merged_ok,
+) -> str | None:
+    """The upstream commit the fork's ``rel`` is really a branded copy of.
+
+    The recorded baseline is the upstream tip the *last published* update
+    branded.  The fork's tree is the last *merged* update, and those are not
+    the same commit whenever a branded-update PR is still open: the factory
+    records the baseline as soon as the pipeline passes, while the fork only
+    carries what was merged.  Every file upstream rewrote in that window then
+    replays against a base ahead of the fork's copy -- the three-way merge sees
+    upstream's own edits as the fork's, collides with the real upstream edits,
+    and the sync fails closed on release-plane files nobody changed.
+
+    So the ancestor is derived instead of assumed.  Walk the commits that
+    touched this path, newest first, and take the first one whose branded text
+    is either the fork's file verbatim (the fork made no local edit here) or an
+    ancestor the replay merges cleanly and losslessly.  "Losslessly" is the
+    whole point: a candidate ancestor is only accepted when the merge keeps
+    every line of the branded tip that the upstream tip still carries (dropping
+    one would silently revert an upstream fix users download) and every line
+    the fork added beyond the branded tip (dropping one would silently revert
+    the fork's own fix).  Failing both, ``None`` is returned and the caller
+    keeps its fail-closed collision.
+
+    ``declared`` is tried first, so a correct baseline costs one lookup and
+    the historical behaviour is unchanged whenever the two agree.
+    """
+    if not upstream_src:
+        return None
+    head = _upstream_head(upstream_src)
+    if not head:
+        return None
+    # Lines the fork itself still carries out of the candidate: upstream text
+    # nobody replaced.  A fork may legitimately overwrite or delete an upstream
+    # line (that is what a fork edit *is*), so only the ones it kept have to
+    # survive the merge; dropping one of those reverts upstream's work or
+    # resurrects a line the fork already retired.
+    theirs_lines = set(theirs.splitlines())
+    ours_lines = [line for line in ours.splitlines()
+                  if line.strip() and line not in theirs_lines]
+    ordered = [declared] if declared else []
+    ordered += [commit for commit in reversed(
+        _upstream_commits_touching(upstream_src, head, rel))
+        if commit != declared]
+    for commit in ordered:
+        text = _upstream_text_at(upstream_src, commit, rel)
+        if text is None:
+            continue
+        ancestor = brand(text)
+        if ancestor == theirs:
+            return commit
+        merged = merged_ok(ancestor, ours, theirs)
+        if merged is None:
+            continue
+        if any(line not in merged for line in ours_lines):
+            continue
+        # The fork's own work is what it holds beyond *this* ancestor -- not
+        # beyond upstream's tip, which would also count lines the fork merely
+        # inherited and upstream has since deleted, and reject ancestors whose
+        # merge did exactly the right thing by dropping them.
+        ancestor_lines = set(ancestor.splitlines())
+        if any(line not in merged for line in theirs.splitlines()
+               if line.strip() and line not in ancestor_lines):
+            continue
+        return commit
+    return None
+
+
 _IMPORT_LINE_RE = re.compile(r"\s*(?:import\s+[\w.]+|from\s+[\w.]+\s+import\s+\S)")
 
 
@@ -15063,6 +15163,19 @@ def _merge_fork_edits(base: str, ours: str, theirs: str) -> tuple[str, bool]:
         resolved, conflicted = _resolve_import_conflict_hunks(proc.stdout)
         return resolved, conflicted
     return proc.stdout, False
+
+
+def _candidate_merge(base: str, ours: str, theirs: str, rel: str,
+                     upstream_src: str, rules: BrandingRules) -> str | None:
+    """The merged text for a candidate ancestor, or ``None`` if it collided.
+
+    Same resolution ladder the replay uses, so the probe judges an ancestor by
+    exactly the merge that would be published -- an ancestor that only looks
+    right under a stricter merge is not a sync point.
+    """
+    merged, conflict = _merge_fork_edits_resolved(
+        base, ours, theirs, rel, upstream_src, rules)
+    return None if conflict else merged
 
 
 def _merge_fork_edits_resolved(base: str, ours: str, theirs: str, rel: str,
@@ -15219,6 +15332,42 @@ def _reconcile_fork_release_divergence(
             continue
         if ours == theirs:
             continue
+        # The fork's copy is the last upstream this fork synced, branded.  When
+        # the two are byte-identical the fork has no edit in this path at all --
+        # there is nothing of the fork's to replay, so the candidate's branded
+        # upstream text is already the union and no hunk merge is needed.  This
+        # has to be decided before the tables below: they describe *older* fork
+        # shapes, so a fork that adopted upstream's text wholesale trips their
+        # "the fork still carries its old shape" guard and the file is reported
+        # as a collision even though the fork changed nothing.  That is exactly
+        # how ``install-e2e-run.yml`` and ``sequencer.py`` were failing closed.
+        #
+        # The ancestor is *derived*, not assumed.  The recorded baseline is the
+        # upstream tip the last published update branded, while the fork only
+        # carries what a maintainer merged -- a branded-update PR can still be
+        # open when the factory records that tip.  Every path upstream rewrote
+        # in that window would then replay against a base that already holds
+        # upstream's edits: the merge reads them as the fork's and collides
+        # with the real ones, failing the whole sync closed on release-plane
+        # files the fork never touched.  ``_fork_sync_point`` asks the fork's
+        # own bytes which revision it synced, and returns ``None`` -- leaving
+        # the path fail-closed -- when no revision reconciles losslessly.
+        synced = None
+        if rules.transform_text(ours) == ours:
+            # Only a candidate that is already fully branded can be asked which
+            # revision it came from: ``_fork_sync_point`` compares the fork's
+            # file against the *branded* upstream at each revision, so an
+            # ``ours`` the tables have not finished branding would license
+            # merging against the wrong base.  A tree still holding unbranded
+            # text is a table's business, not the replay's, and keeps the
+            # declared baseline and its fail-closed behaviour.
+            synced = _fork_sync_point(
+                upstream_src, rel, ours, theirs, baseline, rules.transform_text,
+                lambda base, mine, fork: _candidate_merge(
+                    base, mine, fork, rel, upstream_src, rules))
+        ancestor = _upstream_text_at(upstream_src, synced or baseline, rel)
+        if ancestor is not None and rules.transform_text(ancestor) == theirs:
+            continue
         # Owned release-plane files are decided by the dependencies of the
         # final tree, before any hunk merge (a clean merge can silently drop
         # the same symbols a conflict would have exposed).  False means a
@@ -15243,7 +15392,6 @@ def _reconcile_fork_release_divergence(
                 fh.write(theirs)
             fixed.append(rel)
             continue
-        ancestor = _upstream_text_at(upstream_src, baseline, rel)
         if ancestor is None:
             continue
         ancestor = rules.transform_text(ancestor)
