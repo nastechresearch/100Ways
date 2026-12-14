@@ -19289,7 +19289,7 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
     # Diagnostic Linux runs on canaries even though a default stable claim leaves it out, while
     # Termux remains opt-in via --with termux.
     assert {job for job, runs in canary.items() if not runs} == (
-        {"publish-bundles", "publish-commit"} | upgrade | termux_jobs
+        {"publish-bundles", "publishable", "publish-commit"} | upgrade | termux_jobs
     )
     for linux_job in ("candidates-linux-x64", "candidates-linux-arm64"):
         assert canary[linux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[linux_job], linux_job
@@ -19304,7 +19304,7 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
     assert {job for job in canary if canary[job] != stable_all[job]} == policy_diff | upgrade
     # Every other build and test job runs: Termux and diagnostic Linux included, which a default claim
     # leaves out, and install-e2e, which updates released stable tags to the canary commit.
-    assert {job for job, runs in canary.items() if not runs} == {"publish-bundles", "publish-commit"} | upgrade
+    assert {job for job, runs in canary.items() if not runs} == {"publish-bundles", "publishable", "publish-commit"} | upgrade
     # NasTech ships Termux by default (see lanes.DEFAULT), so only the diagnostic
     # Linux lanes are opted out of a default stable claim.
     for opted_out in ("candidates-linux-x64", "candidates-linux-arm64"):
