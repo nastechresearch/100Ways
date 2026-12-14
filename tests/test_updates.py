@@ -9261,6 +9261,47 @@ def test_fork_lane_release_rewrites_current_upstream_bundle_native_test(tmp_path
     assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
 
 
+def test_stable_release_graph_rewrite2_matches_current_upstream(tmp_path):
+    """Rewrite #2 must match upstream's current canary-diff block verbatim.
+
+    Upstream added a ``publishable`` job to the canary not-running set
+    (100Ways main CI run 49085050028 failed closed on rewrite #2).  The fork
+    pair must carry the same set: on the fork the canary also does not run
+    publishable, publish-bundles or publish-commit beyond the upgrade jobs.
+    """
+    from hundredways.updates import _STABLE_RELEASE_GRAPH_TESTS_EDITS
+
+    rel = "tests/ci/test_stable_release_graph.py"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    current_old2 = (
+        '    termux_jobs = {"candidates-termux", "termux-checks"}\n'
+        '    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")\n'
+        '    policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()\n'
+        '                   if ("canary" in policies) != ("stable" in policies)}\n'
+        '    assert {job for job in canary if canary[job] != stable_all[job]} == policy_diff | upgrade | termux_jobs\n'
+        '    # Diagnostic Linux runs on canaries even though a default stable claim leaves it out, while\n'
+        '    # Termux remains opt-in via --with termux.\n'
+        '    assert {job for job, runs in canary.items() if not runs} == (\n'
+        '        {"publish-bundles", "publishable", "publish-commit"} | upgrade | termux_jobs\n'
+        '    )\n'
+        '    for linux_job in ("candidates-linux-x64", "candidates-linux-arm64"):\n'
+        '        assert canary[linux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[linux_job], linux_job\n'
+        '    canary_with_termux = lane_set.jobs_to_run(lane_set.select(policy="canary", with_=["termux"]), "canary")\n'
+        '    for termux_job in termux_jobs:\n'
+        '        assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job\n'
+        '        assert canary_with_termux[termux_job], termux_job\n'
+    )
+    old1 = _STABLE_RELEASE_GRAPH_TESTS_EDITS[0][0]
+    old3 = _STABLE_RELEASE_GRAPH_TESTS_EDITS[2][0]
+    path.write_text(old1 + current_old2 + old3, encoding="utf-8")
+
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert '"publishable"' in text
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
+
+
 def test_fork_lane_release_noops_on_a_tree_without_the_release_files(tmp_path):
     """A pre-lane tree has nothing to align: absence is a no-op, not an error."""
     assert _reconcile_fork_lane_release_surface(str(tmp_path / "empty")) == []
