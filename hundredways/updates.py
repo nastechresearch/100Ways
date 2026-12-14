@@ -18852,11 +18852,21 @@ def _reconcile_unsigned_desktop_callers(dst: str) -> bool:
                     while cursor < len(lines):
                         line = lines[cursor]
                         if not line.strip():
-                            break
-                        if re.match(r"^    with:\s*$", line.rstrip("\n")):
                             cursor += 1
                             continue
-                        if len(line) - len(line.lstrip(" ")) < 6:
+                        indent = len(line) - len(line.lstrip(" "))
+                        if indent <= 2:
+                            break
+                        if indent == 4:
+                            # Job-call keys between uses: and its inputs (the real leg
+                            # shape carries `secrets: inherit` there): cross them, or
+                            # the scan stops before with: and inserts the declaration
+                            # stray after uses: (invalid YAML, PR #280).
+                            if re.match(r"^    (secrets|with|permissions):(\s|$)", line):
+                                if line.startswith("    with:"):
+                                    insert_at = cursor + 1
+                                cursor += 1
+                                continue
                             break
                         if re.match(r"^      skip-signed:", line):
                             found = cursor

@@ -9490,6 +9490,7 @@ def test_unsigned_desktop_callers_declare_modular_win32_bundle_unsigned(tmp_path
         "      jobs: darwin-arm64\n"
         "  candidates-win32-bundle:\n"
         "    uses: ./.github/workflows/desktop-release-win32-bundle.yml\n"
+        "    secrets: inherit\n"
         "    with:\n"
         "      release-phase: candidate\n"
         "      skip-signed: ${{ !fromJSON(needs.admit.outputs.lanes).windows }}\n"
@@ -9503,6 +9504,10 @@ def test_unsigned_desktop_callers_declare_modular_win32_bundle_unsigned(tmp_path
     text = workflow.read_text(encoding="utf-8")
     assert "      jobs: darwin-arm64\n      skip-signed: true\n" in text
     assert "      release-phase: candidate\n      skip-signed: true\n" in text
+    # The declaration belongs inside with:, never stray between uses: and secrets:
+    # (the real leg shape; a scan that stops at the indent-4 secrets: line
+    # inserts after uses:, producing invalid YAML — PR #280 / main CI drift).
+    assert "uses: ./.github/workflows/desktop-release-win32-bundle.yml\n      skip-signed: true\n" not in text
     assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is False
 
 
