@@ -10278,6 +10278,21 @@ _MERGE_UPSTREAM_TIP = _MERGE_UPSTREAM_BASE.replace(
     '    print("promoting", channel)\n    _touch(channel)\n',
 )
 
+# A third upstream revision, between the fork's sync and the recorded tip: it
+# reworks publish() so the recorded tip's own rewrite of that region is not the
+# only thing between them.  A fork on this revision and a candidate branded
+# from the tip disagree on two regions, which is what a stale baseline looks
+# like from inside the merge.
+_MERGE_UPSTREAM_MIDDLE = _MERGE_UPSTREAM_BASE.replace(
+    'def publish(tag: str) -> str:\n'
+    '    url = f"{FEED}/{tag}/nastech-agent.deb"\n'
+    '    return url\n',
+    'def publish(tag: str, *, verify: bool = True) -> str:\n'
+    '    url = f"{FEED}/{tag}/nastech-agent.deb"\n'
+    '    if verify:\n        _check(url)\n'
+    '    return url\n',
+)
+
 # The fork moved the feed onto GitHub releases -- the fix PR #211 landed.
 _MERGE_FORK = _MERGE_UPSTREAM_BASE.replace(
     'FEED = "https://cdn.example.test/feed"',
@@ -10458,6 +10473,128 @@ def test_the_replay_reads_the_factory_baseline_when_the_fork_has_no_manifest(tmp
     assert unresolved == []
     assert "github.com/nastechresearch/nastech-agent/releases/download" in text
     assert "dry_run: bool = False" in text
+
+
+def _stale_baseline_tree(tmp_path, fork_extra="", tip_text=None,
+                         rel="scripts/releases/stable.py"):
+    """A fork that merged an *older* update than the factory recorded.
+
+    Upstream writes three revisions of the file.  The fork carries the branded
+    text of the middle one (plus ``fork_extra``, its own edit) while
+    ``state/baseline.json`` already names the tip -- exactly what an open
+    branded-update PR produces.  Returns ``(dst, fork, hermes)``.
+    """
+    from hundredways.updates import BrandingRules
+
+    rules = BrandingRules()
+    hermes = tmp_path / "hermes-agent"
+    hermes.mkdir()
+    subprocess.run(["git", "init", "-q", str(hermes)], check=True)
+    subprocess.run(["git", "-C", str(hermes), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(hermes), "config", "user.name", "t"], check=True)
+    hermes = str(hermes)
+    commit(hermes, {rel: _MERGE_UPSTREAM_BASE}, "upstream writes the feed")
+    middle = commit(hermes, {rel: _MERGE_UPSTREAM_MIDDLE}, "upstream adds verify")
+    tip_text = _MERGE_UPSTREAM_TIP if tip_text is None else tip_text
+    tip = commit(hermes, {rel: tip_text}, "upstream reworks promote()")
+
+    parts = Path(rel).parts
+    dst = tmp_path / "branded"
+    dst.joinpath(*parts[:-1]).mkdir(parents=True)
+    (dst.joinpath(*parts)).write_text(rules.transform_text(tip_text))
+
+    fork = tmp_path / "nastech-agent"
+    fork.joinpath(*parts[:-1]).mkdir(parents=True)
+    (fork.joinpath(*parts)).write_text(rules.transform_text(_MERGE_UPSTREAM_MIDDLE) + fork_extra)
+    (fork / "manifest.json").write_text(json.dumps({"upstream_sha": tip}))
+    assert middle != tip
+    return str(dst), str(fork), hermes
+
+
+#: A fork-only edit that survives every upstream revision of this fixture.
+_FORK_EXTRA = """
+
+def _mirror(url: str) -> str:
+    return url.replace("cdn.example.test", "github.com/nastechresearch")
+"""
+
+
+def test_the_declared_baseline_is_checked_against_the_fork_before_it_is_trusted(tmp_path):
+    """A recorded baseline the fork never merged must not invent fork edits.
+
+    ``state/baseline.json`` names the tip the last *published* update branded,
+    but the fork only carries what a maintainer merged.  Replaying against the
+    recorded tip makes upstream's own edits look like the fork's, so the merge
+    either collides with the real ones or drops the fork's edit to make the
+    change fit -- and the candidate fails closed on a path the fork's PR never
+    touched.  nastech-agent #280 was open when 7847a8e6 was recorded and eleven
+    paths failed that way.  The replay derives the sync point from the fork's
+    own bytes and unions both sides instead.
+    """
+    dst, fork, hermes = _stale_baseline_tree(tmp_path, _FORK_EXTRA)
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+
+    text = (Path(dst) / "scripts" / "releases" / "stable.py").read_text()
+    assert unresolved == []
+    assert fixed == ["scripts/releases/stable.py"]
+    # Upstream's newer work and the fork's own edit both land.
+    assert "dry_run: bool = False" in text
+    assert "def _mirror(" in text
+
+
+def test_a_shallow_upstream_clone_refuses_to_derive_a_sync_point(tmp_path, monkeypatch):
+    """No derivable history means no derived baseline.
+
+    The pipeline can run against a shallow clone.  A truncated ``git log``
+    answers "nothing older than the graft" -- and that answer would license
+    merging against whichever revision it happens to list first.  The probe
+    must refuse to answer rather than guess.
+    """
+    dst, fork, hermes = _stale_baseline_tree(tmp_path, _FORK_EXTRA)
+    rel = "scripts/releases/stable.py"
+    rules = updates.BrandingRules()
+    ours = Path(dst, *Path(rel).parts).read_text()
+    theirs = Path(fork, *Path(rel).parts).read_text()
+    args = (hermes, rel, ours, theirs, "",
+            rules.transform_text,
+            lambda base, mine, other: updates._candidate_merge(
+                base, mine, other, rel, hermes, rules))
+    assert updates._fork_sync_point(*args) is not None
+    monkeypatch.setattr(updates, "_is_shallow_clone", lambda _repo: True)
+    assert updates._fork_sync_point(*args) is None
+
+
+def test_the_probe_refuses_an_ancestor_whose_merge_would_drop_a_side(tmp_path):
+    """The probe only accepts a base whose merge keeps every line either side needs.
+
+    That guard is what makes the derivation safe rather than merely convenient:
+    a base that reconciles by silently deleting upstream's fix (or the fork's)
+    is exactly the hybrid a collision exists to prevent, so it must not be
+    returned -- ``None`` leaves the caller fail-closed.
+    """
+    rel = "scripts/releases/publish_probe.py"
+    dst, fork, hermes = _stale_baseline_tree(tmp_path, rel=rel)
+    rules = updates.BrandingRules()
+    ours = Path(dst, *Path(rel).parts).read_text()
+    fork_path = Path(fork, *Path(rel).parts)
+    fork_path.write_text(fork_path.read_text() + _FORK_EXTRA)
+    theirs = fork_path.read_text()
+
+    # An ancestor disagreeing with both sides: the merge cannot keep both.
+    def lossy(base, mine, other):
+        return None
+
+    args = (hermes, rel, ours, theirs, "",
+            rules.transform_text, lossy)
+    assert updates._fork_sync_point(*args) is None
+
+    # With the real merge the same inputs do find a base: the fork's copy is
+    # literally branded upstream text, so one revision answers exactly.
+    real = lambda base, mine, other: updates._candidate_merge(  # noqa: E731
+        base, mine, other, rel, hermes, rules)
+    assert updates._fork_sync_point(hermes, rel, ours, theirs, "", rules.transform_text, real)
 
 
 def _upstream_sha_of(hermes: str, rel: str) -> str:

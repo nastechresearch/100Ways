@@ -14933,11 +14933,28 @@ def _upstream_text_at(upstream_src: str, commit: str, rel: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def _is_shallow_clone(repo: str) -> bool:
+    """True when ``repo``'s history was truncated, so the walk below is partial."""
+    try:
+        proc = subprocess.run(["git", "-C", repo, "rev-parse", "--is-shallow-repository"],
+                              capture_output=True, text=True, check=False)
+    except OSError:
+        return True
+    return proc.stdout.strip() != "false"
+
+
 def _upstream_commits_touching(upstream_src: str, tip: str, rel: str,
-                               limit: int = _FORK_SYNC_SCAN_LIMIT) -> list[str]:
-    """Upstream commits that changed ``rel``, oldest first, up to ``tip``."""
-    if not upstream_src or not tip:
-        return []
+                               limit: int = _FORK_SYNC_SCAN_LIMIT) -> list[str] | None:
+    """Upstream commits that changed ``rel``, oldest first, up to ``tip``.
+
+    ``None`` means the history cannot answer: the clone is shallow, so the walk
+    would stop at the graft and report "nothing older than here" for a path the
+    fork plainly synced before it.  A partial answer is worse than no answer --
+    it would license merging against the wrong revision -- so shallow clones
+    disable the probe and every path keeps its declared baseline.
+    """
+    if not upstream_src or not tip or _is_shallow_clone(upstream_src):
+        return None
     try:
         proc = subprocess.run(
             ["git", "-C", upstream_src, "log", "--format=%H", "--reverse",
@@ -14945,9 +14962,9 @@ def _upstream_commits_touching(upstream_src: str, tip: str, rel: str,
             capture_output=True, text=True, check=False,
         )
     except OSError:
-        return []
+        return None
     if proc.returncode:
-        return []
+        return None
     return [line for line in proc.stdout.split() if line]
 
 
@@ -14990,6 +15007,9 @@ def _fork_sync_point(
     head = _upstream_head(upstream_src)
     if not head:
         return None
+    commits = _upstream_commits_touching(upstream_src, head, rel)
+    if commits is None:
+        return None
     # Lines the fork itself still carries out of the candidate: upstream text
     # nobody replaced.  A fork may legitimately overwrite or delete an upstream
     # line (that is what a fork edit *is*), so only the ones it kept have to
@@ -14999,9 +15019,7 @@ def _fork_sync_point(
     ours_lines = [line for line in ours.splitlines()
                   if line.strip() and line not in theirs_lines]
     ordered = [declared] if declared else []
-    ordered += [commit for commit in reversed(
-        _upstream_commits_touching(upstream_src, head, rel))
-        if commit != declared]
+    ordered += [commit for commit in reversed(commits) if commit != declared]
     for commit in ordered:
         text = _upstream_text_at(upstream_src, commit, rel)
         if text is None:
