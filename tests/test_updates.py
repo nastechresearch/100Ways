@@ -1315,6 +1315,30 @@ def _desktop_release_legs_tree(tmp_path):
     return candidate, path
 
 
+def test_every_moved_leg_anchor_belongs_to_its_own_table_entry():
+    """A moved anchor must not be another entry's hunk wearing a different key.
+
+    The macOS recorder's moved shapes were once keyed on the darwin *receipt*
+    guard too.  Sequential application hid it: entry #6 rewrote the recorder
+    first, so entry #7 found the recorder's post-image and skipped its own
+    guard, shipping a receipt for a leg that wrote no rows.  The mapping is
+    data, so it can be checked as data.
+    """
+    for old, new in _BUNDLED_WORKFLOW_EDITS:
+        for moved_old, moved_new in _BUNDLED_MOVED_LEG_EDITS.get(old, ()):
+            assert moved_new != new, (
+                "a moved variant duplicates its own entry's post-image")
+            for other_old, other_new in _BUNDLED_WORKFLOW_EDITS:
+                if other_old is old:
+                    continue
+                assert moved_new != other_new, (
+                    f"entry {old.splitlines()[0]!r} carries another entry's "
+                    f"post-image as a moved variant")
+                for _o, other_moved_new in _BUNDLED_MOVED_LEG_EDITS.get(other_old, ()):
+                    assert moved_new != other_moved_new, (
+                        "two table entries claim the same moved post-image")
+
+
 def test_desktop_release_leg_guards_write_the_merged_workflow(tmp_path):
     """Three fork PRs edit one upstream-owned workflow, so the rule has to be their union.
 

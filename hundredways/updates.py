@@ -6447,12 +6447,11 @@ _BUNDLED_MOVED_LEG_EDITS = {
     _BUNDLED_UNSIGNED_LEGS_OLD_4: (
         (_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED, _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED),
     ),
-    _BUNDLED_UNSIGNED_LEGS_OLD_5: (
-        (_BUNDLED_MACOS_RECORDER_ROOT_OLD, _BUNDLED_MACOS_RECORDER_ROOT_NEW),
-    ),
-    # Keyed by the table entry object: this is the macOS recorder leg, whose
-    # primary anchor gained a ``root=`` line upstream, so only the line above the
-    # guard moved and the post-image is unchanged.
+    # NOTE: the macOS recorder's moved shapes belong to entry #6 only.  They
+    # were once also keyed on ``_BUNDLED_UNSIGNED_LEGS_OLD_5`` (entry #7, the
+    # darwin receipt's ``skip-signed`` guard), where the post-image is a
+    # different hunk entirely: with the recorder's replacement already in the
+    # file, entry #7 looked "already applied" and its guard was never written.
     _BUNDLED_WORKFLOW_EDITS[6][0]: (
         (_BUNDLED_MACOS_RECORDER_ROOT_OLD, _BUNDLED_MACOS_RECORDER_ROOT_NEW),
         (_BUNDLED_MACOS_RECORDER_INLINE_OLD, _BUNDLED_MACOS_RECORDER_INLINE_NEW),
