@@ -12993,7 +12993,6 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     ".github/workflows/canary-release.yml",
     ".github/workflows/deploy-site.yml",
     ".github/workflows/desktop-bundled-release.yml",
-    ".github/workflows/desktop-bundle-smoke.yml",
     ".github/workflows/js-tests.yml",
     ".github/workflows/lint.yml",
     ".github/workflows/plugin-catalog-ci.yml",
@@ -13340,6 +13339,18 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("def transport_env(",),
         ("def handoff_env(",),
     ),
+    # Upstream collapsed the smoke workflow to a single `smoke` job; the
+    # fork's copy carries the old validate/macos/windows/linux fan-out with
+    # &smoke-env/*smoke-steps anchors.  Per-hunk fork-preferred replay of
+    # that shape onto the single-job text hybridizes into a file with two
+    # `jobs:` keys and dangling aliases (PR #280 candidate).  The branded
+    # single-job shape -- with the Pages/handoff env pins the tables have
+    # already applied candidate-side -- owns the file whole.
+    ".github/workflows/desktop-bundle-smoke.yml": (
+        ("jobs:\n  smoke:", "validate-target", "RELEASE_HANDOFF_STORE: github"),
+        ("&smoke-env",),
+        ("jobs:\n  smoke:",),
+    ),
 }
 
 
@@ -13367,6 +13378,8 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
     ".github/workflows/tests-os.yml": ("os-tests-win-arm64:", "NASTECH_TEST_SLICE:"),
     "tests/ci/test_desktop_bundle_smoke.py": (
         "def handoff_env(", "def transport_env("),
+    ".github/workflows/desktop-bundle-smoke.yml": (
+        "jobs:\n  smoke:", "jobs:\n  validate:"),
     "tests/scripts/test_release_r2.py": ("r2_server", "r2_server"),
     "scripts/check_tool_discovery.py": ("def main(", "def unreached_registrations("),
     "scripts/releases/job_groups.py": ("JOB_GROUPS", "JOB_GROUPS"),
