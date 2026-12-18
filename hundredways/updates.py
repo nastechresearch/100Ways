@@ -6182,6 +6182,41 @@ _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED = """\
           python -m scripts.releases.handoff stage --channel-request "$RUNNER_TEMP/channel-request.json" \\
             --name "$TARGET" --root "$root" "${args[@]}"
 """
+# Upstream's tag-mode stage step no longer wraps a recorder in the same `if`: it
+# moved the recorder to its own step and made the stage unconditional (a
+# commit-only arm plus an always-stage else).  The fork's contract is now that
+# every desktop leg describes the bytes it actually built, signed or not, so
+# this layout needs its own anchor: add RELEASE_PHASE / SKIP_SIGNED to the step
+# env and put the `--unsigned`-aware recorder back ahead of the commit-only arm.
+_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2 = """\
+        # The feed input stays in the tag archive until the leg and its smoke pass.
+        run: |
+          root="$GITHUB_WORKSPACE/apps/desktop/release"
+          args=(--include '*.dmg' --include '*.zip' --include '*.blockmap' --include '*-mac.yml')
+          if [ -f "$root/metadata-macos-${TARGET##*-}.json" ]; then args+=(--include 'metadata-*.json'); fi
+          if [ -n "$NASTECH_BUILD_COMMIT" ] && [ -z "$NASTECH_PAYLOAD_TAG" ]; then
+"""
+_BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2 = """\
+          RELEASE_PHASE: ${{ inputs.release-phase }}
+          SKIP_SIGNED: ${{ inputs.skip-signed }}
+        # The feed input stays in the tag archive until the leg and its smoke pass.
+        run: |
+          root="$GITHUB_WORKSPACE/apps/desktop/release"
+          args=(--include '*.dmg' --include '*.zip' --include '*.blockmap' --include '*-mac.yml')
+          # Every desktop leg describes its own bytes, signed or not: the row
+          # carries the package identity and is provenance-bound by its stamp.
+          if [ "$RELEASE_PHASE" = candidate ] || { [ "$NASTECH_DESKTOP_VARIANT" = bundled ] && [[ "$NASTECH_PAYLOAD_TAG" == canary.* ]]; }; then
+            signing_args=()
+            if [ "$SKIP_SIGNED" = true ]; then signing_args+=(--unsigned); fi
+            python -m scripts.ci.python_packages ruamel.yaml==0.18.17 -- \\
+              -m scripts.bundles.release_artifacts record --platform macos --arch "${TARGET##*-}" \\
+              --root "$root" --tag "$NASTECH_PAYLOAD_TAG" --commit "$RELEASE_COMMIT" \\
+              "${signing_args[@]}" \\
+              --out "$root/metadata-macos-${TARGET##*-}.json"
+            args+=(--include 'metadata-*.json')
+          fi
+          if [ -n "$NASTECH_BUILD_COMMIT" ] && [ -z "$NASTECH_PAYLOAD_TAG" ]; then
+"""
 _BUNDLED_UNSIGNED_LEGS_OLD_4 = """\
         # The feed input stays in the tag archive until the leg and its smoke pass.
         run: |
@@ -6400,6 +6435,7 @@ _BUNDLED_MOVED_LEG_EDITS = {
     ),
     _BUNDLED_UNSIGNED_LEGS_OLD_4: (
         (_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED, _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED),
+        (_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2, _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2),
     ),
 }
 

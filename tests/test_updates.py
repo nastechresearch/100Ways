@@ -320,6 +320,9 @@ from hundredways.updates import (
     _BUNDLED_UNSIGNED_LEGS_OLD_3,
     _BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED,
     _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED,
+    _BUNDLED_UNSIGNED_LEGS_OLD_4,
+    _BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2,
+    _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2,
     _reconcile_desktop_release_leg_guards,
     _reconcile_termux_apt_flat_feed,
     _reconcile_github_pages_release_plane,
@@ -1414,6 +1417,53 @@ def test_desktop_release_leg_guards_apply_the_ruamel_wrapped_macos_recorder(tmp_
     assert _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED in updated
     for _label, marker in _BUNDLED_LEG_MARKERS:
         assert marker in updated
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
+
+
+def test_desktop_release_leg_guards_apply_the_commit_only_stage_shape(tmp_path):
+    """Upstream moved the tag-mode macOS stage to a commit-only / always-stage shape.
+
+    100Ways PR #231 pipeline run 50325996633 (job 155245390561) failed closed
+    because the recorder guard's anchor had moved.  The fork's contract --
+    every leg describes the bytes it actually built, signed or not -- is kept
+    by restoring the ``--unsigned``-aware recorder ahead of the commit arm.  RED
+    with the new variant disabled (exact CI error), GREEN with it present.
+    """
+    candidate = tmp_path / "candidate"
+    path = candidate.joinpath(*_BUNDLED_WORKFLOW_REL.split("/"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = "\n".join(old for old, _ in _BUNDLED_WORKFLOW_EDITS)
+    text = text.replace(_BUNDLED_UNSIGNED_LEGS_OLD_4,
+                        _BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2, 1)
+    path.write_text(text, encoding="utf-8")
+
+    # RED: without the newly derived variant the rule sees only retired anchors.
+    saved = _BUNDLED_MOVED_LEG_EDITS[_BUNDLED_UNSIGNED_LEGS_OLD_4]
+    try:
+        _BUNDLED_MOVED_LEG_EDITS[_BUNDLED_UNSIGNED_LEGS_OLD_4] = tuple(
+            pair for pair in saved if pair[0] != _BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2
+        )
+        with pytest.raises(DesktopReleaseLegAnchorError, match="not all"):
+            _reconcile_desktop_release_leg_guards(str(candidate))
+    finally:
+        _BUNDLED_MOVED_LEG_EDITS[_BUNDLED_UNSIGNED_LEGS_OLD_4] = saved
+
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == [_BUNDLED_WORKFLOW_REL]
+    updated = path.read_text(encoding="utf-8")
+    assert _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2 in updated
+    for _label, marker in _BUNDLED_LEG_MARKERS:
+        assert marker in updated
+    # The fork's replacement is inserted, not substituted: every upstream line,
+    # including the metadata include and the commit-only arm, stays intact.
+    def stage_block(source):
+        start = source.index("        # The feed input stays in the tag archive")
+        end = source.index('          if [ -n "$NASTECH_BUILD_COMMIT" ]', start)
+        return source[start:end]
+
+    expected = stage_block(text.replace(_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2,
+                                        _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2, 1))
+    assert stage_block(updated) == expected
+    assert '"${signing_args[@]}"' in stage_block(updated)
     assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
 
 
