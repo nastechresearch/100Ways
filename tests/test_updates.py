@@ -291,6 +291,8 @@ from hundredways.updates import (
     _LIVE_HOLDER_JOIN_REL,
     _UPSTREAM_LIVE_HOLDER_FIX_MARKERS,
     _upstream_live_holder_fix_supersedes,
+    _UPSTREAM_R6_HOLDER_FIX_MARKERS,
+    _upstream_r6_holder_fix_supersedes,
     _R6_CHECKOUT_HOLDER_CLOCK,
     _R6_CHECKOUT_HOLDER_EVENT,
     _R6_CHECKOUT_HOLDER_REL,
@@ -1129,6 +1131,36 @@ def test_windows_holder_clock_waits_accept_upstream_live_holder_fix(tmp_path):
     assert _upstream_live_holder_fix_supersedes(upstream_live)
     assert _reconcile_windows_holder_clock_waits(str(candidate)) == [_R6_CHECKOUT_HOLDER_REL]
     assert live.read_text(encoding="utf-8") == upstream_live
+
+
+def _upstream_r6_holder_text() -> str:
+    """Upstream's replacement checkout holder, reduced to the markers the rule checks."""
+    return (
+        "import json, subprocess, time\n"
+        "from contextlib import ExitStack\n"
+        "from tests.waiting import wait_until\n\n"
+        + "\n".join(_UPSTREAM_R6_HOLDER_FIX_MARKERS)
+        + "\n"
+    )
+
+
+def test_windows_holder_clock_waits_accept_upstream_r6_holder_fix(tmp_path):
+    """Upstream's event-waited checkout holder must not be replaced by the older fork edit.
+
+    100Ways PR #231 pipeline run 49222391973 (job 151429177864) failed closed
+    because upstream rewrote this fixture.  The new shape is strictly stronger
+    than the fork's: it takes the real lock, waits on the hand-off's own line and
+    a distinct second, and records the release time from the same fixture.  RED
+    before the supersedes detector, GREEN after; the rule remains in force for
+    the clock-shaped fixture.
+    """
+    candidate, r6, live = _windows_holder_clock_tree(tmp_path)
+    upstream_r6 = _upstream_r6_holder_text()
+    r6.write_text(upstream_r6, encoding="utf-8")
+
+    assert _upstream_r6_holder_fix_supersedes(upstream_r6)
+    assert _reconcile_windows_holder_clock_waits(str(candidate)) == [_LIVE_HOLDER_JOIN_REL]
+    assert r6.read_text(encoding="utf-8") == upstream_r6
 
 
 def test_windows_holder_clock_waits_stop_when_the_fixture_moves(tmp_path):

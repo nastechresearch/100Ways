@@ -5214,6 +5214,39 @@ def _upstream_live_holder_fix_supersedes(text: str) -> bool:
         text.count("_assert_closed_tree_exits(tree, holders)") == 2
         and all(marker in text for marker in _UPSTREAM_LIVE_HOLDER_FIX_MARKERS)
     )
+
+
+#: Upstream also replaced the checkout-lock holder itself: it takes the lock with
+#: ``_try_lock`` inside an ``ExitStack``, waits for the hand-off's own keeping-line
+#: *or* the helper's exit, holds into a distinct Unix second so a missing second
+#: publication cannot pass by timestamp coincidence, and records the release time
+#: from that same fixture.  That is the event-based wait this rule used to inject,
+#: with a stronger assertion, so the fork's older rewrite must not replace it.
+#: Every marker is required: a partial or unknown shape still falls through to the
+#: checked edits and fails closed rather than silently losing the wait.
+_UPSTREAM_R6_HOLDER_FIX_MARKERS = (
+    "released_at = 0",
+    "with ExitStack() as held:",
+    "def release_after_wait(home: Path, proc: subprocess.Popen) -> None:",
+    "nonlocal released_at",
+    "initial = json.loads(result_path.read_text(encoding='utf-8-sig'))['finished_at']",
+    "wait_until(lambda: int(time.time()) > initial, what='a distinct release timestamp')",
+    "released_at = int(time.time())",
+    "held.close()",
+    "after_start=release_after_wait,",
+    "assert result is not None and result['ok'] is True and result['finished_at'] >= released_at, result",
+)
+
+
+def _upstream_r6_holder_fix_supersedes(text: str) -> bool:
+    """True only when upstream's complete event-wait replacement is present."""
+    return (
+        all(marker in text for marker in _UPSTREAM_R6_HOLDER_FIX_MARKERS)
+        and "_TIMED_CHECKOUT_HOLDER" not in text
+        and "print('locked', flush=True)" not in text
+    )
+
+
 _R6_CHECKOUT_HOLDER_CLOCK = '''_TIMED_CHECKOUT_HOLDER = """
 import msvcrt, os, sys, time
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_BINARY, 0o644)
@@ -5334,12 +5367,15 @@ def _reconcile_windows_holder_clock_waits(dst: str) -> list[str]:
     the tree's identity (pid plus create-time) while the parent is alive to be
     asked, killing only what still matches the identity it recorded.
 
-    Upstream later replaced this file with its own version of the fix: it records
-    the holders by cwd before the swap, waits for them and the helper's console
-    host to exit, and no longer asserts a cached ``is_running()`` value.  When
-    that complete implementation is present the rule leaves it alone; the fork's
-    older edit is only re-applied to the older clock-shaped fixture, and an
-    unknown shape still fails closed.
+    Upstream later replaced both files with its own versions of the fix.  The
+    live-holder file records the holders by cwd before the swap, waits for them
+    and the helper's console host to exit, and no longer asserts a cached
+    ``is_running()`` value.  The checkout holder takes the lock inside an
+    ``ExitStack``, waits for the hand-off's keeping-line (or the helper's exit),
+    holds into a distinct second, and records the release time itself.  When a
+    complete replacement is present the rule leaves it alone; the fork's older
+    edits are only re-applied to the older clock-shaped fixtures, and an unknown
+    shape still fails closed.
 
     Neither edit touches a budget, a guard or a timeout: the R6 wait stays at
     ``MarkerReleaseWaitSeconds`` 7200 and no assertion is relaxed.  The live-holder
@@ -5360,6 +5396,8 @@ def _reconcile_windows_holder_clock_waits(dst: str) -> list[str]:
         if text is None:
             continue
         if rel == _LIVE_HOLDER_JOIN_REL and _upstream_live_holder_fix_supersedes(text):
+            continue
+        if rel == _R6_CHECKOUT_HOLDER_REL and _upstream_r6_holder_fix_supersedes(text):
             continue
         updated = text
         for old, new in edits:
