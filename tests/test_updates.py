@@ -334,6 +334,9 @@ from hundredways.updates import (
     _HANDOFF_SMOKE_WORKFLOW_REL,
     _HANDOFF_STAGING_TEST_REL,
     _HANDOFF_SURFACES,
+    _HANDOFF_MODULE_OLD_4,
+    _HANDOFF_MODULE_OLD_4_MOVED,
+    _HANDOFF_MOVED_EDITS,
     _reconcile_github_release_handoff_plane,
     _HANDOFF_ADMISSION_STALE_BLOCK,
     _HANDOFF_BUNDLED_WORKFLOW_NEW_8,
@@ -1604,6 +1607,36 @@ def test_every_handoff_anchor_names_bytes_upstream_still_ships(tmp_path):
             head = old.strip().splitlines()[0][:60]
             assert text.count(old) == 1, f"{rel}: anchor absent or ambiguous: {head}"
             assert new not in text, f"{rel}: the fork's shape is already upstream's: {head}"
+
+
+def test_handoff_plane_accepts_the_inlined_put_anchor(tmp_path):
+    """Upstream inlined ``file=`` onto the ``r2.put`` line in ``_put_row``.
+
+    100Ways PR #231 run 50333650563 (job 155272863357) failed closed because
+    the short anchor no longer appeared.  The fork still routes that put
+    through the store resolver: the new line needs its own anchor, and the
+    earlier layout stays valid.  RED with the variant removed (exact CI
+    error), GREEN with it present.
+    """
+    candidate = _handoff_plane_tree(tmp_path)
+    path = candidate.joinpath(*_HANDOFF_MODULE_REL.split("/"))
+    text = path.read_text(encoding="utf-8")
+    assert text.count(_HANDOFF_MODULE_OLD_4) == 1
+    path.write_text(text.replace(_HANDOFF_MODULE_OLD_4,
+                                 _HANDOFF_MODULE_OLD_4_MOVED, 1), encoding="utf-8")
+
+    saved = _HANDOFF_MOVED_EDITS[_HANDOFF_MODULE_OLD_4]
+    try:
+        _HANDOFF_MOVED_EDITS[_HANDOFF_MODULE_OLD_4] = ()
+        with pytest.raises(GitHubReleaseHandoffAnchorError, match="not all"):
+            _reconcile_github_release_handoff_plane(str(candidate))
+    finally:
+        _HANDOFF_MOVED_EDITS[_HANDOFF_MODULE_OLD_4] = saved
+
+    assert _reconcile_github_release_handoff_plane(str(candidate)) == _HANDOFF_SURFACE_RELS
+    updated = path.read_text(encoding="utf-8")
+    assert 'store().put(tag=receipt.get("tag", ""), key=prefix + row["path"], file=str(selected[row["path"]]),' in updated
+    assert _reconcile_github_release_handoff_plane(str(candidate)) == []
 
 
 def test_the_handoff_plane_lands_on_upstreams_real_files(tmp_path):

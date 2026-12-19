@@ -6801,9 +6801,23 @@ _HANDOFF_MODULE_NEW_3 = """\
 _HANDOFF_MODULE_OLD_4 = """\
         r2.put(tag=receipt.get("tag", ""), key=prefix + row["path"],
 """
+# Upstream lifted `file=str(...)` onto the same line when it extracted
+# ``_put_row``.  The fork still has to route that put through the store
+# resolver, so the new line is its own anchor; the earlier layout stays valid.
+_HANDOFF_MODULE_OLD_4_MOVED = """\
+        r2.put(tag=receipt.get("tag", ""), key=prefix + row["path"], file=str(selected[row["path"]]),
+"""
 _HANDOFF_MODULE_NEW_4 = """\
         store().put(tag=receipt.get("tag", ""), key=prefix + row["path"],
 """
+_HANDOFF_MODULE_NEW_4_MOVED = """\
+        store().put(tag=receipt.get("tag", ""), key=prefix + row["path"], file=str(selected[row["path"]]),
+"""
+_HANDOFF_MOVED_EDITS = {
+    _HANDOFF_MODULE_OLD_4: (
+        (_HANDOFF_MODULE_OLD_4_MOVED, _HANDOFF_MODULE_NEW_4_MOVED),
+    ),
+}
 _HANDOFF_MODULE_OLD_5 = """\
         r2.put(tag=receipt.get("tag", ""), key=prefix + file.name,
 """
@@ -7479,11 +7493,14 @@ def _reconcile_github_release_handoff_plane(dst: str) -> list[str]:
         if text is None:
             continue
         updated = text
-        if any(old in updated for old, _ in edits):
+        if any(old in updated or any(updated.count(before) == 1 for before, _ in _HANDOFF_MOVED_EDITS.get(old, ()))
+               for old, _ in edits):
             for old, new in edits:
-                if new in updated:
+                if new in updated or any(after in updated for _, after in _HANDOFF_MOVED_EDITS.get(old, ())):
                     continue
-                if updated.count(old) != 1:
+                variants = ((old, new),) + _HANDOFF_MOVED_EDITS.get(old, ())
+                matches = [(before, after) for before, after in variants if updated.count(before) == 1]
+                if len(matches) != 1:
                     raise GitHubReleaseHandoffAnchorError(
                         f"{rel} carries part of the handoff shapes this rule rewrites but not all "
                         "of them. Upstream moved the handoff plane: re-derive the table against "
@@ -7491,7 +7508,8 @@ def _reconcile_github_release_handoff_plane(dst: str) -> list[str]:
                         "stages to one archive and fetches from another publishes a release whose "
                         "packages nobody can download."
                     )
-                updated = updated.replace(old, new, 1)
+                before, after = matches[0]
+                updated = updated.replace(before, after, 1)
         if marker not in updated:
             raise GitHubReleaseHandoffAnchorError(
                 f"{rel} carries neither the shapes this rule rewrites nor {what}, so the plane "
