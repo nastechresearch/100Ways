@@ -5214,6 +5214,39 @@ def _upstream_live_holder_fix_supersedes(text: str) -> bool:
         text.count("_assert_closed_tree_exits(tree, holders)") == 2
         and all(marker in text for marker in _UPSTREAM_LIVE_HOLDER_FIX_MARKERS)
     )
+
+
+#: Upstream also replaced the checkout-lock holder itself: it takes the lock with
+#: ``_try_lock`` inside an ``ExitStack``, waits for the hand-off's own keeping-line
+#: *or* the helper's exit, holds into a distinct Unix second so a missing second
+#: publication cannot pass by timestamp coincidence, and records the release time
+#: from that same fixture.  That is the event-based wait this rule used to inject,
+#: with a stronger assertion, so the fork's older rewrite must not replace it.
+#: Every marker is required: a partial or unknown shape still falls through to the
+#: checked edits and fails closed rather than silently losing the wait.
+_UPSTREAM_R6_HOLDER_FIX_MARKERS = (
+    "released_at = 0",
+    "with ExitStack() as held:",
+    "def release_after_wait(home: Path, proc: subprocess.Popen) -> None:",
+    "nonlocal released_at",
+    "initial = json.loads(result_path.read_text(encoding='utf-8-sig'))['finished_at']",
+    "wait_until(lambda: int(time.time()) > initial, what='a distinct release timestamp')",
+    "released_at = int(time.time())",
+    "held.close()",
+    "after_start=release_after_wait,",
+    "assert result is not None and result['ok'] is True and result['finished_at'] >= released_at, result",
+)
+
+
+def _upstream_r6_holder_fix_supersedes(text: str) -> bool:
+    """True only when upstream's complete event-wait replacement is present."""
+    return (
+        all(marker in text for marker in _UPSTREAM_R6_HOLDER_FIX_MARKERS)
+        and "_TIMED_CHECKOUT_HOLDER" not in text
+        and "print('locked', flush=True)" not in text
+    )
+
+
 _R6_CHECKOUT_HOLDER_CLOCK = '''_TIMED_CHECKOUT_HOLDER = """
 import msvcrt, os, sys, time
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_BINARY, 0o644)
@@ -5334,12 +5367,15 @@ def _reconcile_windows_holder_clock_waits(dst: str) -> list[str]:
     the tree's identity (pid plus create-time) while the parent is alive to be
     asked, killing only what still matches the identity it recorded.
 
-    Upstream later replaced this file with its own version of the fix: it records
-    the holders by cwd before the swap, waits for them and the helper's console
-    host to exit, and no longer asserts a cached ``is_running()`` value.  When
-    that complete implementation is present the rule leaves it alone; the fork's
-    older edit is only re-applied to the older clock-shaped fixture, and an
-    unknown shape still fails closed.
+    Upstream later replaced both files with its own versions of the fix.  The
+    live-holder file records the holders by cwd before the swap, waits for them
+    and the helper's console host to exit, and no longer asserts a cached
+    ``is_running()`` value.  The checkout holder takes the lock inside an
+    ``ExitStack``, waits for the hand-off's keeping-line (or the helper's exit),
+    holds into a distinct second, and records the release time itself.  When a
+    complete replacement is present the rule leaves it alone; the fork's older
+    edits are only re-applied to the older clock-shaped fixtures, and an unknown
+    shape still fails closed.
 
     Neither edit touches a budget, a guard or a timeout: the R6 wait stays at
     ``MarkerReleaseWaitSeconds`` 7200 and no assertion is relaxed.  The live-holder
@@ -5360,6 +5396,8 @@ def _reconcile_windows_holder_clock_waits(dst: str) -> list[str]:
         if text is None:
             continue
         if rel == _LIVE_HOLDER_JOIN_REL and _upstream_live_holder_fix_supersedes(text):
+            continue
+        if rel == _R6_CHECKOUT_HOLDER_REL and _upstream_r6_holder_fix_supersedes(text):
             continue
         updated = text
         for old, new in edits:
@@ -6144,6 +6182,41 @@ _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED = """\
           python -m scripts.releases.handoff stage --channel-request "$RUNNER_TEMP/channel-request.json" \\
             --name "$TARGET" --root "$root" "${args[@]}"
 """
+# Upstream's tag-mode stage step no longer wraps a recorder in the same `if`: it
+# moved the recorder to its own step and made the stage unconditional (a
+# commit-only arm plus an always-stage else).  The fork's contract is now that
+# every desktop leg describes the bytes it actually built, signed or not, so
+# this layout needs its own anchor: add RELEASE_PHASE / SKIP_SIGNED to the step
+# env and put the `--unsigned`-aware recorder back ahead of the commit-only arm.
+_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2 = """\
+        # The feed input stays in the tag archive until the leg and its smoke pass.
+        run: |
+          root="$GITHUB_WORKSPACE/apps/desktop/release"
+          args=(--include '*.dmg' --include '*.zip' --include '*.blockmap' --include '*-mac.yml')
+          if [ -f "$root/metadata-macos-${TARGET##*-}.json" ]; then args+=(--include 'metadata-*.json'); fi
+          if [ -n "$NASTECH_BUILD_COMMIT" ] && [ -z "$NASTECH_PAYLOAD_TAG" ]; then
+"""
+_BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2 = """\
+          RELEASE_PHASE: ${{ inputs.release-phase }}
+          SKIP_SIGNED: ${{ inputs.skip-signed }}
+        # The feed input stays in the tag archive until the leg and its smoke pass.
+        run: |
+          root="$GITHUB_WORKSPACE/apps/desktop/release"
+          args=(--include '*.dmg' --include '*.zip' --include '*.blockmap' --include '*-mac.yml')
+          # Every desktop leg describes its own bytes, signed or not: the row
+          # carries the package identity and is provenance-bound by its stamp.
+          if [ "$RELEASE_PHASE" = candidate ] || { [ "$NASTECH_DESKTOP_VARIANT" = bundled ] && [[ "$NASTECH_PAYLOAD_TAG" == canary.* ]]; }; then
+            signing_args=()
+            if [ "$SKIP_SIGNED" = true ]; then signing_args+=(--unsigned); fi
+            python -m scripts.ci.python_packages ruamel.yaml==0.18.17 -- \\
+              -m scripts.bundles.release_artifacts record --platform macos --arch "${TARGET##*-}" \\
+              --root "$root" --tag "$NASTECH_PAYLOAD_TAG" --commit "$RELEASE_COMMIT" \\
+              "${signing_args[@]}" \\
+              --out "$root/metadata-macos-${TARGET##*-}.json"
+            args+=(--include 'metadata-*.json')
+          fi
+          if [ -n "$NASTECH_BUILD_COMMIT" ] && [ -z "$NASTECH_PAYLOAD_TAG" ]; then
+"""
 _BUNDLED_UNSIGNED_LEGS_OLD_4 = """\
         # The feed input stays in the tag archive until the leg and its smoke pass.
         run: |
@@ -6362,6 +6435,7 @@ _BUNDLED_MOVED_LEG_EDITS = {
     ),
     _BUNDLED_UNSIGNED_LEGS_OLD_4: (
         (_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED, _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED),
+        (_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2, _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2),
     ),
 }
 
@@ -6727,9 +6801,23 @@ _HANDOFF_MODULE_NEW_3 = """\
 _HANDOFF_MODULE_OLD_4 = """\
         r2.put(tag=receipt.get("tag", ""), key=prefix + row["path"],
 """
+# Upstream lifted `file=str(...)` onto the same line when it extracted
+# ``_put_row``.  The fork still has to route that put through the store
+# resolver, so the new line is its own anchor; the earlier layout stays valid.
+_HANDOFF_MODULE_OLD_4_MOVED = """\
+        r2.put(tag=receipt.get("tag", ""), key=prefix + row["path"], file=str(selected[row["path"]]),
+"""
 _HANDOFF_MODULE_NEW_4 = """\
         store().put(tag=receipt.get("tag", ""), key=prefix + row["path"],
 """
+_HANDOFF_MODULE_NEW_4_MOVED = """\
+        store().put(tag=receipt.get("tag", ""), key=prefix + row["path"], file=str(selected[row["path"]]),
+"""
+_HANDOFF_MOVED_EDITS = {
+    _HANDOFF_MODULE_OLD_4: (
+        (_HANDOFF_MODULE_OLD_4_MOVED, _HANDOFF_MODULE_NEW_4_MOVED),
+    ),
+}
 _HANDOFF_MODULE_OLD_5 = """\
         r2.put(tag=receipt.get("tag", ""), key=prefix + file.name,
 """
@@ -7405,11 +7493,14 @@ def _reconcile_github_release_handoff_plane(dst: str) -> list[str]:
         if text is None:
             continue
         updated = text
-        if any(old in updated for old, _ in edits):
+        if any(old in updated or any(updated.count(before) == 1 for before, _ in _HANDOFF_MOVED_EDITS.get(old, ()))
+               for old, _ in edits):
             for old, new in edits:
-                if new in updated:
+                if new in updated or any(after in updated for _, after in _HANDOFF_MOVED_EDITS.get(old, ())):
                     continue
-                if updated.count(old) != 1:
+                variants = ((old, new),) + _HANDOFF_MOVED_EDITS.get(old, ())
+                matches = [(before, after) for before, after in variants if updated.count(before) == 1]
+                if len(matches) != 1:
                     raise GitHubReleaseHandoffAnchorError(
                         f"{rel} carries part of the handoff shapes this rule rewrites but not all "
                         "of them. Upstream moved the handoff plane: re-derive the table against "
@@ -7417,7 +7508,8 @@ def _reconcile_github_release_handoff_plane(dst: str) -> list[str]:
                         "stages to one archive and fetches from another publishes a release whose "
                         "packages nobody can download."
                     )
-                updated = updated.replace(old, new, 1)
+                before, after = matches[0]
+                updated = updated.replace(before, after, 1)
         if marker not in updated:
             raise GitHubReleaseHandoffAnchorError(
                 f"{rel} carries neither the shapes this rule rewrites nor {what}, so the plane "
@@ -12993,7 +13085,6 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     ".github/workflows/canary-release.yml",
     ".github/workflows/deploy-site.yml",
     ".github/workflows/desktop-bundled-release.yml",
-    ".github/workflows/desktop-bundle-smoke.yml",
     ".github/workflows/js-tests.yml",
     ".github/workflows/lint.yml",
     ".github/workflows/plugin-catalog-ci.yml",
@@ -13340,6 +13431,18 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("def transport_env(",),
         ("def handoff_env(",),
     ),
+    # Upstream collapsed the smoke workflow to a single `smoke` job; the
+    # fork's copy carries the old validate/macos/windows/linux fan-out with
+    # &smoke-env/*smoke-steps anchors.  Per-hunk fork-preferred replay of
+    # that shape onto the single-job text hybridizes into a file with two
+    # `jobs:` keys and dangling aliases (PR #280 candidate).  The branded
+    # single-job shape -- with the Pages/handoff env pins the tables have
+    # already applied candidate-side -- owns the file whole.
+    ".github/workflows/desktop-bundle-smoke.yml": (
+        ("jobs:\n  smoke:", "validate-target", "RELEASE_HANDOFF_STORE: github"),
+        ("&smoke-env",),
+        ("jobs:\n  smoke:",),
+    ),
 }
 
 
@@ -13367,6 +13470,8 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
     ".github/workflows/tests-os.yml": ("os-tests-win-arm64:", "NASTECH_TEST_SLICE:"),
     "tests/ci/test_desktop_bundle_smoke.py": (
         "def handoff_env(", "def transport_env("),
+    ".github/workflows/desktop-bundle-smoke.yml": (
+        "jobs:\n  smoke:", "jobs:\n  validate:"),
     "tests/scripts/test_release_r2.py": ("r2_server", "r2_server"),
     "scripts/check_tool_discovery.py": ("def main(", "def unreached_registrations("),
     "scripts/releases/job_groups.py": ("JOB_GROUPS", "JOB_GROUPS"),
@@ -18852,11 +18957,21 @@ def _reconcile_unsigned_desktop_callers(dst: str) -> bool:
                     while cursor < len(lines):
                         line = lines[cursor]
                         if not line.strip():
-                            break
-                        if re.match(r"^    with:\s*$", line.rstrip("\n")):
                             cursor += 1
                             continue
-                        if len(line) - len(line.lstrip(" ")) < 6:
+                        indent = len(line) - len(line.lstrip(" "))
+                        if indent <= 2:
+                            break
+                        if indent == 4:
+                            # Job-call keys between uses: and its inputs (the real leg
+                            # shape carries `secrets: inherit` there): cross them, or
+                            # the scan stops before with: and inserts the declaration
+                            # stray after uses: (invalid YAML, PR #280).
+                            if re.match(r"^    (secrets|with|permissions):(\s|$)", line):
+                                if line.startswith("    with:"):
+                                    insert_at = cursor + 1
+                                cursor += 1
+                                continue
                             break
                         if re.match(r"^      skip-signed:", line):
                             found = cursor
@@ -19289,7 +19404,7 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
     # Diagnostic Linux runs on canaries even though a default stable claim leaves it out, while
     # Termux remains opt-in via --with termux.
     assert {job for job, runs in canary.items() if not runs} == (
-        {"publish-bundles", "publish-commit"} | upgrade | termux_jobs
+        {"publish-bundles", "publishable", "publish-commit"} | upgrade | termux_jobs
     )
     for linux_job in ("candidates-linux-x64", "candidates-linux-arm64"):
         assert canary[linux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[linux_job], linux_job
@@ -19304,7 +19419,7 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
     assert {job for job in canary if canary[job] != stable_all[job]} == policy_diff | upgrade
     # Every other build and test job runs: Termux and diagnostic Linux included, which a default claim
     # leaves out, and install-e2e, which updates released stable tags to the canary commit.
-    assert {job for job, runs in canary.items() if not runs} == {"publish-bundles", "publish-commit"} | upgrade
+    assert {job for job, runs in canary.items() if not runs} == {"publish-bundles", "publishable", "publish-commit"} | upgrade
     # NasTech ships Termux by default (see lanes.DEFAULT), so only the diagnostic
     # Linux lanes are opted out of a default stable claim.
     for opted_out in ("candidates-linux-x64", "candidates-linux-arm64"):
@@ -19782,6 +19897,14 @@ _PICK_RELEASE_TAGS = "scripts/sandbox/pick-release-tags.sh"
 _FORK_BASELINE_MARK = "# NasTech: an update leg has to start from an install this fork can drive."
 _PICK_TAGS_ANCHOR = ('    if not tags:\n'
                      '        raise ValueError("No released baseline tags remain")\n')
+# Upstream retired the empty-tags guard and now rejects a missing floor tag
+# instead (it enumerates origin with ls-remote and sorts by creation date).
+# Both shapes are real upstream files this engine has had to brand: keep the
+# legacy anchor for the recorded fixtures and accept the current guard too,
+# inserting the fork filter just before whichever guard the source ships.
+_PICK_TAGS_ANCHOR_CURRENT = ('    if FLOOR_TAG not in tags:\n'
+                             '        raise ValueError(f"Floor release {FLOOR_TAG} is not on origin")\n')
+_PICK_TAGS_ANCHORS = (_PICK_TAGS_ANCHOR, _PICK_TAGS_ANCHOR_CURRENT)
 _PICK_SHELL_ANCHOR = 'total="${#tags[@]}"\n'
 
 _PICK_TAGS_BASELINES = '''    # NasTech: an update leg has to start from an install this fork can drive.
@@ -19881,14 +20004,17 @@ def _reconcile_fork_release_baselines(dst: str) -> list[str]:
     samples the source project's tags again.
     """
     changed: list[str] = []
-    for rel, anchor, block in ((_PICK_TAGS, _PICK_TAGS_ANCHOR, _PICK_TAGS_BASELINES),
-                               (_PICK_RELEASE_TAGS, _PICK_SHELL_ANCHOR, _PICK_SHELL_BASELINES)):
+    for rel, anchors, block in ((_PICK_TAGS, _PICK_TAGS_ANCHORS, _PICK_TAGS_BASELINES),
+                                (_PICK_RELEASE_TAGS, (_PICK_SHELL_ANCHOR,),
+                                 _PICK_SHELL_BASELINES)):
         text = _sgl_read(dst, rel)
         if text is None or _FORK_BASELINE_MARK in text:
             continue
-        if text.count(anchor) != 1:
+        anchor = next((candidate for candidate in anchors if text.count(candidate) == 1), None)
+        if anchor is None:
             raise ForkReleaseBaselineError(
-                f"{rel} no longer holds exactly one copy of {anchor!r}, the point "
+                f"{rel} no longer holds exactly one copy of any known anchor "
+                f"({', '.join(repr(candidate) for candidate in anchors)}), the point "
                 "_reconcile_fork_release_baselines samples fork-published baselines "
                 "at; re-derive it against the current file, or the release lane goes "
                 "back to sampling tags this fork cannot update from.")

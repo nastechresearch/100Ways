@@ -291,6 +291,8 @@ from hundredways.updates import (
     _LIVE_HOLDER_JOIN_REL,
     _UPSTREAM_LIVE_HOLDER_FIX_MARKERS,
     _upstream_live_holder_fix_supersedes,
+    _UPSTREAM_R6_HOLDER_FIX_MARKERS,
+    _upstream_r6_holder_fix_supersedes,
     _R6_CHECKOUT_HOLDER_CLOCK,
     _R6_CHECKOUT_HOLDER_EVENT,
     _R6_CHECKOUT_HOLDER_REL,
@@ -318,6 +320,9 @@ from hundredways.updates import (
     _BUNDLED_UNSIGNED_LEGS_OLD_3,
     _BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED,
     _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED,
+    _BUNDLED_UNSIGNED_LEGS_OLD_4,
+    _BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2,
+    _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2,
     _reconcile_desktop_release_leg_guards,
     _reconcile_termux_apt_flat_feed,
     _reconcile_github_pages_release_plane,
@@ -329,6 +334,9 @@ from hundredways.updates import (
     _HANDOFF_SMOKE_WORKFLOW_REL,
     _HANDOFF_STAGING_TEST_REL,
     _HANDOFF_SURFACES,
+    _HANDOFF_MODULE_OLD_4,
+    _HANDOFF_MODULE_OLD_4_MOVED,
+    _HANDOFF_MOVED_EDITS,
     _reconcile_github_release_handoff_plane,
     _HANDOFF_ADMISSION_STALE_BLOCK,
     _HANDOFF_BUNDLED_WORKFLOW_NEW_8,
@@ -1131,6 +1139,36 @@ def test_windows_holder_clock_waits_accept_upstream_live_holder_fix(tmp_path):
     assert live.read_text(encoding="utf-8") == upstream_live
 
 
+def _upstream_r6_holder_text() -> str:
+    """Upstream's replacement checkout holder, reduced to the markers the rule checks."""
+    return (
+        "import json, subprocess, time\n"
+        "from contextlib import ExitStack\n"
+        "from tests.waiting import wait_until\n\n"
+        + "\n".join(_UPSTREAM_R6_HOLDER_FIX_MARKERS)
+        + "\n"
+    )
+
+
+def test_windows_holder_clock_waits_accept_upstream_r6_holder_fix(tmp_path):
+    """Upstream's event-waited checkout holder must not be replaced by the older fork edit.
+
+    100Ways PR #231 pipeline run 49222391973 (job 151429177864) failed closed
+    because upstream rewrote this fixture.  The new shape is strictly stronger
+    than the fork's: it takes the real lock, waits on the hand-off's own line and
+    a distinct second, and records the release time from the same fixture.  RED
+    before the supersedes detector, GREEN after; the rule remains in force for
+    the clock-shaped fixture.
+    """
+    candidate, r6, live = _windows_holder_clock_tree(tmp_path)
+    upstream_r6 = _upstream_r6_holder_text()
+    r6.write_text(upstream_r6, encoding="utf-8")
+
+    assert _upstream_r6_holder_fix_supersedes(upstream_r6)
+    assert _reconcile_windows_holder_clock_waits(str(candidate)) == [_LIVE_HOLDER_JOIN_REL]
+    assert r6.read_text(encoding="utf-8") == upstream_r6
+
+
 def test_windows_holder_clock_waits_stop_when_the_fixture_moves(tmp_path):
     candidate, r6, live = _windows_holder_clock_tree(tmp_path)
     r6.write_text(
@@ -1385,6 +1423,53 @@ def test_desktop_release_leg_guards_apply_the_ruamel_wrapped_macos_recorder(tmp_
     assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
 
 
+def test_desktop_release_leg_guards_apply_the_commit_only_stage_shape(tmp_path):
+    """Upstream moved the tag-mode macOS stage to a commit-only / always-stage shape.
+
+    100Ways PR #231 pipeline run 50325996633 (job 155245390561) failed closed
+    because the recorder guard's anchor had moved.  The fork's contract --
+    every leg describes the bytes it actually built, signed or not -- is kept
+    by restoring the ``--unsigned``-aware recorder ahead of the commit arm.  RED
+    with the new variant disabled (exact CI error), GREEN with it present.
+    """
+    candidate = tmp_path / "candidate"
+    path = candidate.joinpath(*_BUNDLED_WORKFLOW_REL.split("/"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = "\n".join(old for old, _ in _BUNDLED_WORKFLOW_EDITS)
+    text = text.replace(_BUNDLED_UNSIGNED_LEGS_OLD_4,
+                        _BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2, 1)
+    path.write_text(text, encoding="utf-8")
+
+    # RED: without the newly derived variant the rule sees only retired anchors.
+    saved = _BUNDLED_MOVED_LEG_EDITS[_BUNDLED_UNSIGNED_LEGS_OLD_4]
+    try:
+        _BUNDLED_MOVED_LEG_EDITS[_BUNDLED_UNSIGNED_LEGS_OLD_4] = tuple(
+            pair for pair in saved if pair[0] != _BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2
+        )
+        with pytest.raises(DesktopReleaseLegAnchorError, match="not all"):
+            _reconcile_desktop_release_leg_guards(str(candidate))
+    finally:
+        _BUNDLED_MOVED_LEG_EDITS[_BUNDLED_UNSIGNED_LEGS_OLD_4] = saved
+
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == [_BUNDLED_WORKFLOW_REL]
+    updated = path.read_text(encoding="utf-8")
+    assert _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2 in updated
+    for _label, marker in _BUNDLED_LEG_MARKERS:
+        assert marker in updated
+    # The fork's replacement is inserted, not substituted: every upstream line,
+    # including the metadata include and the commit-only arm, stays intact.
+    def stage_block(source):
+        start = source.index("        # The feed input stays in the tag archive")
+        end = source.index('          if [ -n "$NASTECH_BUILD_COMMIT" ]', start)
+        return source[start:end]
+
+    expected = stage_block(text.replace(_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2,
+                                        _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2, 1))
+    assert stage_block(updated) == expected
+    assert '"${signing_args[@]}"' in stage_block(updated)
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
+
+
 def test_desktop_release_leg_guards_apply_the_builtshared_bundled_build(tmp_path):
     """Upstream's bundled build sets ``$builtShared`` inside the signing guard.
 
@@ -1522,6 +1607,36 @@ def test_every_handoff_anchor_names_bytes_upstream_still_ships(tmp_path):
             head = old.strip().splitlines()[0][:60]
             assert text.count(old) == 1, f"{rel}: anchor absent or ambiguous: {head}"
             assert new not in text, f"{rel}: the fork's shape is already upstream's: {head}"
+
+
+def test_handoff_plane_accepts_the_inlined_put_anchor(tmp_path):
+    """Upstream inlined ``file=`` onto the ``r2.put`` line in ``_put_row``.
+
+    100Ways PR #231 run 50333650563 (job 155272863357) failed closed because
+    the short anchor no longer appeared.  The fork still routes that put
+    through the store resolver: the new line needs its own anchor, and the
+    earlier layout stays valid.  RED with the variant removed (exact CI
+    error), GREEN with it present.
+    """
+    candidate = _handoff_plane_tree(tmp_path)
+    path = candidate.joinpath(*_HANDOFF_MODULE_REL.split("/"))
+    text = path.read_text(encoding="utf-8")
+    assert text.count(_HANDOFF_MODULE_OLD_4) == 1
+    path.write_text(text.replace(_HANDOFF_MODULE_OLD_4,
+                                 _HANDOFF_MODULE_OLD_4_MOVED, 1), encoding="utf-8")
+
+    saved = _HANDOFF_MOVED_EDITS[_HANDOFF_MODULE_OLD_4]
+    try:
+        _HANDOFF_MOVED_EDITS[_HANDOFF_MODULE_OLD_4] = ()
+        with pytest.raises(GitHubReleaseHandoffAnchorError, match="not all"):
+            _reconcile_github_release_handoff_plane(str(candidate))
+    finally:
+        _HANDOFF_MOVED_EDITS[_HANDOFF_MODULE_OLD_4] = saved
+
+    assert _reconcile_github_release_handoff_plane(str(candidate)) == _HANDOFF_SURFACE_RELS
+    updated = path.read_text(encoding="utf-8")
+    assert 'store().put(tag=receipt.get("tag", ""), key=prefix + row["path"], file=str(selected[row["path"]]),' in updated
+    assert _reconcile_github_release_handoff_plane(str(candidate)) == []
 
 
 def test_the_handoff_plane_lands_on_upstreams_real_files(tmp_path):
@@ -9261,6 +9376,47 @@ def test_fork_lane_release_rewrites_current_upstream_bundle_native_test(tmp_path
     assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
 
 
+def test_stable_release_graph_rewrite2_matches_current_upstream(tmp_path):
+    """Rewrite #2 must match upstream's current canary-diff block verbatim.
+
+    Upstream added a ``publishable`` job to the canary not-running set
+    (100Ways main CI run 49085050028 failed closed on rewrite #2).  The fork
+    pair must carry the same set: on the fork the canary also does not run
+    publishable, publish-bundles or publish-commit beyond the upgrade jobs.
+    """
+    from hundredways.updates import _STABLE_RELEASE_GRAPH_TESTS_EDITS
+
+    rel = "tests/ci/test_stable_release_graph.py"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    current_old2 = (
+        '    termux_jobs = {"candidates-termux", "termux-checks"}\n'
+        '    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")\n'
+        '    policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()\n'
+        '                   if ("canary" in policies) != ("stable" in policies)}\n'
+        '    assert {job for job in canary if canary[job] != stable_all[job]} == policy_diff | upgrade | termux_jobs\n'
+        '    # Diagnostic Linux runs on canaries even though a default stable claim leaves it out, while\n'
+        '    # Termux remains opt-in via --with termux.\n'
+        '    assert {job for job, runs in canary.items() if not runs} == (\n'
+        '        {"publish-bundles", "publishable", "publish-commit"} | upgrade | termux_jobs\n'
+        '    )\n'
+        '    for linux_job in ("candidates-linux-x64", "candidates-linux-arm64"):\n'
+        '        assert canary[linux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[linux_job], linux_job\n'
+        '    canary_with_termux = lane_set.jobs_to_run(lane_set.select(policy="canary", with_=["termux"]), "canary")\n'
+        '    for termux_job in termux_jobs:\n'
+        '        assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job\n'
+        '        assert canary_with_termux[termux_job], termux_job\n'
+    )
+    old1 = _STABLE_RELEASE_GRAPH_TESTS_EDITS[0][0]
+    old3 = _STABLE_RELEASE_GRAPH_TESTS_EDITS[2][0]
+    path.write_text(old1 + current_old2 + old3, encoding="utf-8")
+
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert '"publishable"' in text
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
+
+
 def test_fork_lane_release_noops_on_a_tree_without_the_release_files(tmp_path):
     """A pre-lane tree has nothing to align: absence is a no-op, not an error."""
     assert _reconcile_fork_lane_release_surface(str(tmp_path / "empty")) == []
@@ -9449,6 +9605,7 @@ def test_unsigned_desktop_callers_declare_modular_win32_bundle_unsigned(tmp_path
         "      jobs: darwin-arm64\n"
         "  candidates-win32-bundle:\n"
         "    uses: ./.github/workflows/desktop-release-win32-bundle.yml\n"
+        "    secrets: inherit\n"
         "    with:\n"
         "      release-phase: candidate\n"
         "      skip-signed: ${{ !fromJSON(needs.admit.outputs.lanes).windows }}\n"
@@ -9462,6 +9619,10 @@ def test_unsigned_desktop_callers_declare_modular_win32_bundle_unsigned(tmp_path
     text = workflow.read_text(encoding="utf-8")
     assert "      jobs: darwin-arm64\n      skip-signed: true\n" in text
     assert "      release-phase: candidate\n      skip-signed: true\n" in text
+    # The declaration belongs inside with:, never stray between uses: and secrets:
+    # (the real leg shape; a scan that stops at the indent-4 secrets: line
+    # inserts after uses:, producing invalid YAML — PR #280 / main CI drift).
+    assert "uses: ./.github/workflows/desktop-release-win32-bundle.yml\n      skip-signed: true\n" not in text
     assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is False
 
 
@@ -14266,6 +14427,43 @@ def test_waiver_collision_keeps_branded_packaged_bundle_name():
     theirs = 'bundle = f"{signed} / packaged bundle (open-app-update)"\n'
     assert updates._resolve_collision_taking_branded_release_plane(
         ours, theirs, rel, BrandingRules()) == ours
+
+
+def test_smoke_workflow_collision_keeps_branded_single_job_shape():
+    """Upstream collapsed the smoke workflow to one job; the fork's multi-job
+    copy (anchors &smoke-env/*smoke-steps) must not hybridize onto it.
+
+    Fork-preferred hunks produced a file with two `jobs:` keys and dangling
+    aliases in the PR #280 candidate; the branded single-job shape (with the
+    handoff table's env pins already applied candidate-side) owns the file.
+    """
+    rel = ".github/workflows/desktop-bundle-smoke.yml"
+    ours = (
+        "env:\n"
+        "  RELEASE_CHANNEL_STORE: github\n"
+        "  RELEASE_HANDOFF_STORE: github\n"
+        "jobs:\n"
+        "  smoke:\n"
+        "    env:\n"
+        "      GH_TOKEN: ${{ github.token }}\n"
+        "      PLATFORM: ${{ inputs.platform }}\n"
+        "    steps:\n"
+        "      - id: validate-target\n"
+        "        run: echo ok\n"
+    )
+    theirs = (
+        "jobs:\n"
+        "  validate:\n"
+        "    steps: []\n"
+        "  macos:\n"
+        "    env: &smoke-env\n"
+        "      GH_TOKEN: ${{ github.token }}\n"
+        "    steps: &smoke-steps\n"
+        "      - run: echo fork\n"
+        "  windows:\n"
+        "    steps: *smoke-steps\n"
+    )
+    assert _resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == ours
 
 
 def test_r2_collision_keeps_branded_and_reapplies_fork_deltas(tmp_path):
