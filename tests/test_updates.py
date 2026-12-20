@@ -103,6 +103,7 @@ from hundredways.updates import (
     _BROWSE_DDL_UNGUARDED,
     _BROWSE_RECONCILE_REL,
     _DEV_GUIDE_DIR,
+    _DEV_GUIDE_DIR_CURRENT,
     _agents_chain,
     _reconcile_agents_md_chain_cap,
     _reconcile_assets_worker_config,
@@ -12503,6 +12504,41 @@ def test_reconcile_agents_md_clears_the_branded_chain_overrun(tmp_path):
     assert _reconcile_agents_md_chain_cap(str(tree)) == ["gateway/AGENTS.md"]
     after = (tree / "gateway/AGENTS.md").read_text(encoding="utf-8")
     assert len(root) + len(after) == 29_964
+
+
+def test_reconcile_agents_md_clears_the_current_fumadocs_chain_overrun(tmp_path, monkeypatch):
+    """Upstream moved long-form docs to apps/docs/content/en/developer-guide/.
+
+    100Ways PR #231 run 50472608554 (job 155744163141) failed closed because
+    the rule only recognized the retired website/docs prefix: the branded
+    ``AGENTS.md + gateway/AGENTS.md`` chain measured 30655 > 30600.  The root
+    declares the new directory, so area pointers repeating it are redundant;
+    dropping them keeps every sentence intact.  RED with the old-only prefix
+    (exact CI error), GREEN after recognizing the new one.
+    """
+    root = _padded("Long-form background: `%s`.\n" % _DEV_GUIDE_DIR_CURRENT, 12_023)
+    gateway = _padded(
+        "Applies on top of the root `AGENTS.md`. Long-form: `%sgateway-internals.md`.\n" % _DEV_GUIDE_DIR_CURRENT
+        + "without spending an attempt. Long form: `%sgateway-internals.md` § wait.\n" % _DEV_GUIDE_DIR_CURRENT,
+        18_634,
+    )
+    tree = _agents_chain_tree(tmp_path, root=root,
+                              area={"gateway/AGENTS.md": gateway},
+                              chain_max=30_600, root_max=12_100, hint_max=32_000)
+    assert len(root) + len(gateway) == 30_657 > 30_600
+
+    monkeypatch.setattr(updates, "_DEV_GUIDE_DIRS", (_DEV_GUIDE_DIR,))
+    with pytest.raises(AgentsChainCapError, match="chain still over budget"):
+        _reconcile_agents_md_chain_cap(str(tree))
+    monkeypatch.undo()
+
+    assert _reconcile_agents_md_chain_cap(str(tree)) == ["gateway/AGENTS.md"]
+    after = (tree / "gateway/AGENTS.md").read_text(encoding="utf-8")
+    assert _DEV_GUIDE_DIR_CURRENT not in after
+    assert "`gateway-internals.md`" in after
+    assert len(root) + len(after) == 30_583
+    assert _DEV_GUIDE_DIR_CURRENT in (tree / "AGENTS.md").read_text(encoding="utf-8")
+    assert _reconcile_agents_md_chain_cap(str(tree)) == []
 
 
 def test_reconcile_agents_md_stops_when_a_chain_is_still_over(tmp_path):

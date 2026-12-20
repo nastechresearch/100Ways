@@ -20204,7 +20204,16 @@ def _reconcile_fork_seed_from_upstream_line(dst: str, upstream_src: str) -> list
 # fails forty minutes later.  Neither cap is ever edited here.
 
 _DEV_GUIDE_DIR = "website/docs/developer-guide/"
-_DEV_GUIDE_POINTER_RE = re.compile(re.escape(_DEV_GUIDE_DIR) + r"([A-Za-z0-9._/-]+\.md)")
+# Upstream moved the Fumadocs tree to apps/docs/content/en; the root AGENTS.md
+# now declares that directory, so area pointers repeating it are just as
+# redundant as the old website/docs form.  Both are accepted: a candidate
+# branded from either upstream layout gets the same bare-file-name rewrite.
+_DEV_GUIDE_DIR_CURRENT = "apps/docs/content/en/developer-guide/"
+_DEV_GUIDE_DIRS = (_DEV_GUIDE_DIR, _DEV_GUIDE_DIR_CURRENT)
+_DEV_GUIDE_POINTER_RE = re.compile(
+    "(?:" + "|".join(re.escape(directory) for directory in _DEV_GUIDE_DIRS)
+    + r")([A-Za-z0-9._/-]+\.md)"
+)
 _AGENTS_SIZE_CHECKER = "scripts/ci/check_agents_md_size.py"
 _SUBDIRECTORY_HINTS = "agent/subdirectory_hints.py"
 _ROOT_AGENTS = "AGENTS.md"
@@ -20298,7 +20307,7 @@ def _reconcile_agents_md_chain_cap(dst: str) -> list[str]:
     chain_max = _chain_cap_constant(dst, _AGENTS_SIZE_CHECKER, "CHAIN_MAX_CHARS")
     hint_max = _chain_cap_constant(dst, _SUBDIRECTORY_HINTS, "_MAX_HINT_CHARS")
     changed: list[str] = []
-    if _DEV_GUIDE_DIR in texts[_ROOT_AGENTS]:
+    if any(directory in texts[_ROOT_AGENTS] for directory in _DEV_GUIDE_DIRS):
         for rel in sorted(texts):
             if rel == _ROOT_AGENTS:
                 continue  # the root is where the directory is stated, once, for every chain
