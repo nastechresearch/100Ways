@@ -13132,6 +13132,23 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     # carries those lane rewrites from the last sync plus the Termux block --
     # wins its collided hunks.
     "tests/scripts/test_windows_autoupdate_promotion.py",
+    # Upstream reworked the release/E2E lanes and their tests in the same
+    # regions this fork had already changed for its own lanes.  The fork's
+    # hunks are the documented answer for each: the fork's own test budgets,
+    # its release-tag sampler, its unsigned Windows fixture and its termux
+    # plane.  A hunk resolution still unions upstream's non-conflicting lines.
+    ".github/workflows/install-e2e.yml",
+    ".github/workflows/skills-index-freshness.yml",
+    "scripts/releases/pick_tags.py",
+    "scripts/releases/waiver.py",
+    "tests/scripts/desktop_update/test_desktop_update_windows_commit_outcome.py",
+    "tests/scripts/desktop_update/test_desktop_update_windows_marker_ops.py",
+    "tests/scripts/install/test_windows_uia_buttons.py",
+    "tests/scripts/test_code_health_cli.py",
+    "tests/scripts/test_desktop_build_cache.py",
+    "tests/scripts/test_pooled_state_reset.py",
+    "tests/scripts/test_release_tag_sampling.py",
+    "tests/scripts/test_run_tests_parallel.py",
 )
 
 # Upstream reshaped the whole release plane around per-dispatch claim tags while
@@ -13273,15 +13290,12 @@ _UPSTREAM_AUTHORITATIVE_E2E_WORKFLOWS: dict[
 #: is how the branded candidate shipped 29 red tests at 92a76db.
 _WholeFileAnchors = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
 _FORK_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
-    # The fork owns the unsigned/direct-dispatch release plane.  Its sequencer
-    # removed the claim-tag head-recovery helpers while separately adding the
-    # Termux APT advance; upstream's budget helpers and Linux tests belong to
-    # the claim-tag plane the fork deliberately does not ship.
-    "scripts/releases/sequencer.py": (
-        ("RECONCILE_R2_BUDGET_SECONDS", "def _reconcile_linux("),
-        ("channel_releases.advance_termux_apt(", "def reconcile("),
-        ("def _unfinished_desktop_head(", "RECONCILE_R2_BUDGET_SECONDS"),
-    ),
+    # scripts/releases/sequencer.py used to be fork-authoritative whole: the
+    # fork had dropped the claim-tag head-recovery helpers while adding its
+    # Termux advance.  Upstream has since adopted both, so the fork's old
+    # guard anchors no longer hold and the three-way replay is conflict-free
+    # (its result is upstream's branded text).  No whole-file take is needed;
+    # a stale guard here would fail the candidate over a solved divergence.
     # The fork's test file now also carries the Linux promotion test (adopted
     # with the sequencer suites), so its absence is no longer the guard: the
     # fork side still owns the file whole, windows-store fixture included.
@@ -13351,9 +13365,11 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
     # the sharded shape at the old shard count, so the stale-copy discriminator
     # is upstream's current shard list, not sharding itself.
     ".github/workflows/e2e-desktop-core.yml": (
-        ("matrix.shard", "Desktop core E2E (Linux,", "timeout-minutes: 40"),
-        ("Desktop core E2E (Linux",),
-        ("shard: [1, 2, 3, 4, 5, 6]",),
+        # Upstream now drives a dynamic ten-shard matrix at a 30-minute
+        # budget; the fork's older static three-shard copy must not replace it.
+        ("matrix.shard", "Desktop core E2E (Linux,", "timeout-minutes: 30"),
+        ("shard: [1, 2, 3]",),
+        ("fromJSON(inputs.specs",),
     ),
     # The fork's transport helpers are re-applied after the replay by
     # _reconcile_r2_fork_deltas; the file body itself is upstream's current
@@ -13401,11 +13417,11 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("steps.install.outputs.bootstrap_skip != 'unavailable'",),
         ("leg_retry.py",),
     ),
-    ".github/workflows/install-e2e-run.yml": (
-        ("leg_retry.py", "psutil==7.2.2"),
-        ("Run install + update E2E",),
-        ("leg_retry.py",),
-    ),
+    # install-e2e-run.yml used to be upstream-authoritative whole because the
+    # fork lacked upstream's leg-retry runner; the fork has since adopted it,
+    # so that guard no longer holds and the three-way replay is conflict-free
+    # (its result is upstream's branded text).  Retire the stale whole-file
+    # take rather than fail the candidate on a solved divergence.
     # Per-journey matrix jobs (one runner per journey file) replaced the
     # single serial install-update job; the fork's budgets for the serial
     # shape are re-applied on the new shape by _reconcile_ci_runner_budgets.
@@ -13451,7 +13467,6 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
 #: own unit tests deliberately reuse these paths with a few-line body; they
 #: must keep the ordinary (still fail-closed) three-way behaviour.
 _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
-    "scripts/releases/sequencer.py": ("def reconcile(", "def reconcile("),
     "tests/scripts/test_release_sequencer.py": (
         "def test_a_sole_green_draft_waits_without_autopublish",
         "def test_a_sole_green_draft_waits_without_autopublish",
@@ -13464,7 +13479,6 @@ _RELEASE_PLANE_RECOGNIZERS: dict[str, tuple[str, str]] = {
         "composed = ET.fromstring"),
     ".github/workflows/install-e2e-macos-run.yml": ("leg_retry.py", "bootstrap_skip"),
     ".github/workflows/install-e2e-windows-run.yml": ("leg_retry.py", "bootstrap_skip"),
-    ".github/workflows/install-e2e-run.yml": ("leg_retry.py", "Run install + update E2E"),
     ".github/workflows/windows-install-update-e2e.yml": (
         "Plan Windows install + update journeys", "NASTECH_TEST_WORKERS"),
     ".github/workflows/tests-os.yml": ("os-tests-win-arm64:", "NASTECH_TEST_SLICE:"),
@@ -13748,6 +13762,8 @@ def _dependency_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
 
 def _dedupe_identical_lockfile_section_keys(
     lines: list[str], section: str,
+    preferred: dict[str, list[str]] | None = None,
+    preferred_version_key: str | None = None,
 ) -> list[str] | None:
     """Drop repeated identical blocks for the same key in a lock section.
 
@@ -13766,7 +13782,7 @@ def _dedupe_identical_lockfile_section_keys(
     segment = lines[start + 1:end]
     key_re = re.compile(r"^  ('(?:[^']|'')*'|[^:\s][^:]*):")
     out: list[str] = []
-    seen: dict[str, list[str]] = {}
+    seen: dict[str, tuple[str, int, list[str]]] = {}
     index = 0
     while index < len(segment):
         line = segment[index]
@@ -13792,10 +13808,28 @@ def _dedupe_identical_lockfile_section_keys(
             comparable.pop()
         rendered = "".join(comparable)
         if key in seen:
-            if rendered == seen[key][0]:
+            first, position, first_block = seen[key]
+            if rendered == first:
                 continue  # identical repeat; drop it, keep one copy + separator
+            # A fork-pinned region can carry the fork's older version of a
+            # record upstream also publishes under the same key (the
+            # @playwright/test snapshot is the live case).  The candidate's
+            # branded record is the one its manifests resolve to, so when the
+            # preferred side supplies either copy, keep that one and drop the
+            # other instead of failing over a duplicate pnpm would reject.
+            if (preferred is not None and key in preferred
+                    and (preferred_version_key is None or key == preferred_version_key)):
+                wanted = "".join(
+                    line for line in preferred[key] if line.strip()
+                ).rstrip() + "\n"
+                if wanted == rendered:
+                    continue
+                if wanted == first:
+                    out[position:position + len(first_block)] = block
+                    seen[key] = (rendered, position, block)
+                    continue
             return None
-        seen[key] = [rendered]
+        seen[key] = (rendered, len(out), block)
         out.extend(block)
     return lines[:start + 1] + out + lines[end:]
 
@@ -13999,7 +14033,9 @@ def _lockfile_section_blocks(
     return blocks
 
 
-def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> str | None:
+def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str,
+                                          fallback: str | None = None,
+                                          playwright: str | None = None) -> str | None:
     """Make a cleanly merged lock's importers match the candidate manifests.
 
     A three-way merge can be conflict-free yet incoherent: when the baseline
@@ -14023,6 +14059,13 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     ours_lines = ours.splitlines(keepends=True)
     merged_spans = _lockfile_top_level_spans(merged_lines)
     ours_spans = _lockfile_top_level_spans(ours_lines)
+    # A fork-pinned override can force a version upstream never published
+    # (``katex@0.19.0``).  Its package/snapshot record is then absent from the
+    # branded side and can only be restored from the fork's own lock, which
+    # the caller passes as a fallback -- never used to override a record the
+    # branded side does carry.
+    fallback_lines = fallback.splitlines(keepends=True) if fallback else []
+    fallback_spans = _lockfile_top_level_spans(fallback_lines) if fallback_lines else {}
     if "importers" not in merged_spans:
         return None
 
@@ -14098,6 +14141,18 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
         for override_key, override_value, _line in declared_overrides:
             if re.fullmatch(r"@[^/\s]+/[^@\s>]+|[^@\s>]+", override_key):
                 exact_overrides[override_key] = override_value.strip().strip("'\"")
+
+    def _fallback_allowed(name: str, version: str) -> bool:
+        """Only a fork-pinned override may restore a record from the fork lock.
+
+        Any other fork record is stale relative to the branded candidate: a
+        lock whose candidate manifest asks for a different Playwright version
+        must stay fail-closed rather than silently adopt the fork's older
+        snapshot.  ``exact_overrides`` is read from the candidate workspace,
+        which the replay has already resolved to the fork's pin plane.
+        """
+        core = version.split("(", 1)[0]
+        return exact_overrides.get(name) == core
 
     def _entry_specifier(block: list[str]) -> str | None:
         spec_match = re.search(r"^\s+specifier:\s*(.*?)\s*$", "".join(block), re.M)
@@ -14268,13 +14323,16 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     # from either section's final block enqueue into both queues.
     # Packages key on the core version; snapshots key on the full
     # peer-suffixed version an entry or a snapshot dependency names.
-    section_blocks: dict[str, tuple[dict[str, list[str]], dict[str, list[str]]]] = {}
+    section_blocks: dict[str, tuple[dict[str, list[str]], dict[str, list[str]],
+                                    dict[str, list[str]]]] = {}
     spans_now = _lockfile_top_level_spans(lines)
     for section in ("packages", "snapshots"):
         if section in spans_now and section in ours_spans:
             section_blocks[section] = (
                 _lockfile_section_blocks(lines, spans_now[section]),
                 _lockfile_section_blocks(ours_lines, ours_spans[section]),
+                _lockfile_section_blocks(fallback_lines, fallback_spans[section])
+                if section in fallback_spans else {},
             )
     restored_by_section: dict[str, list[str]] = {"packages": [], "snapshots": []}
     restored_keys_by_section: dict[str, set[str]] = {"packages": set(), "snapshots": set()}
@@ -14302,15 +14360,19 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
             visited.add(identity)
             if "packages" not in section_blocks:
                 return None
-            merged_blocks, ours_blocks = section_blocks["packages"]
+            merged_blocks, ours_blocks, fallback_blocks = section_blocks["packages"]
             prefix = f"{key}@{core}"
             present_key = _find_section_block(merged_blocks, prefix)
             final_block = merged_blocks[present_key] if present_key else None
             if final_block is None:
                 source_key = _find_section_block(ours_blocks, prefix)
+                source = ours_blocks
+                if source_key is None and _fallback_allowed(key, core):
+                    source_key = _find_section_block(fallback_blocks, prefix)
+                    source = fallback_blocks
                 if source_key is None:
                     return None
-                final_block = ours_blocks[source_key]
+                final_block = source[source_key]
                 if source_key not in restored_keys_by_section["packages"]:
                     restored_keys_by_section["packages"].add(source_key)
                     restored_by_section["packages"].extend(final_block)
@@ -14328,7 +14390,7 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
             visited.add(identity)
             if "snapshots" not in section_blocks:
                 return None
-            merged_blocks, ours_blocks = section_blocks["snapshots"]
+            merged_blocks, ours_blocks, fallback_blocks = section_blocks["snapshots"]
             exact = f"{key}@{version}"
             final_block = merged_blocks.get(exact)
             if final_block is None:
@@ -14336,9 +14398,16 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
                     candidate for candidate in ours_blocks
                     if candidate == exact or candidate.startswith(exact + "(")
                 ]
+                source = ours_blocks
+                if len(candidates) != 1 and _fallback_allowed(key, version):
+                    candidates = [
+                        candidate for candidate in fallback_blocks
+                        if candidate == exact or candidate.startswith(exact + "(")
+                    ]
+                    source = fallback_blocks
                 if len(candidates) != 1:
                     return None
-                final_block = ours_blocks[candidates[0]]
+                final_block = source[candidates[0]]
                 if candidates[0] not in restored_keys_by_section["snapshots"]:
                     restored_keys_by_section["snapshots"].add(candidates[0])
                     restored_by_section["snapshots"].extend(final_block)
@@ -14362,7 +14431,11 @@ def _sync_lockfile_importers_to_manifests(dst: str, merged: str, ours: str) -> s
     # pnpm refuses any duplicate mapping key, so collapse repeated identical
     # blocks; a repeated key with differing content fails closed.
     for section in ("packages", "snapshots"):
-        deduped = _dedupe_identical_lockfile_section_keys(lines, section)
+        deduped = _dedupe_identical_lockfile_section_keys(
+            lines, section,
+            preferred=section_blocks[section][1] if section in section_blocks else None,
+            preferred_version_key=f"'@playwright/test@{playwright}'" if playwright else None,
+        )
         if deduped is None:
             return None
         lines = deduped
@@ -14717,7 +14790,7 @@ def _resolve_pnpm_lock_divergence(
         # from the candidate manifests, restoring lost branded entries and
         # their package records; anything it cannot judge fails closed here
         # instead of publishing a lock no frozen install will accept.
-        synced = _sync_lockfile_importers_to_manifests(dst, merged, ours)
+        synced = _sync_lockfile_importers_to_manifests(dst, merged, ours, fallback=theirs)
         if synced is None:
             return None
         if not all(pin in synced for pin in fork_pins):
@@ -14745,34 +14818,45 @@ def _resolve_pnpm_lock_divergence(
 
     pinned = tuple(
         (pin.split("@", 1)[0], pin.split(": ", 1)[1]) for pin in fork_pins)
+    def judged(text: str) -> str | None:
+        if f"'@playwright/test@{playwright}':" not in text:
+            return None
+        if not all(pin in text for pin in fork_pins):
+            return None
+        # Entry keys with their colon, not bare substrings: a fabricated bare
+        # ``glob@14.0.3`` line satisfied the substring form while leaving the
+        # lock unparseable and the pinned package missing.
+        if not all(f"{name}@{version}:" in text for name, version in pinned):
+            return None
+        if rules.transform_text(text) != text:
+            return None
+        return text
+
     resolved, unresolved = _resolve_hunks_taking_ours_keep_manifest_deps(
         merged, dst, pinned)
-    if unresolved or "<<<<<<<" in resolved or ">>>>>>>" in resolved:
-        return None
-    # Hunk resolution governs only the conflicted regions; clean regions
-    # may still carry fork records the candidate manifests no longer
-    # declare (the same stale-wins shape as the conflict-free case), and
-    # dropped branded package records may leave resolved entries pointing
-    # at versions the lock no longer carries.  Re-derive every importer
-    # from the manifests on the resolved text before judging it: the
-    # sync replaces stale specifiers with the branded entries and
-    # restores missing records, so the version checks below run against
-    # the manifest-coherent result rather than the raw hunk outcome.
-    synced = _sync_lockfile_importers_to_manifests(dst, resolved, ours)
-    if synced is None:
-        return None
-    if f"'@playwright/test@{playwright}':" not in synced:
-        return None
-    if not all(pin in synced for pin in fork_pins):
-        return None
-    # Entry keys with their colon, not bare substrings: a fabricated bare
-    # ``glob@14.0.3`` line satisfied the substring form while leaving the
-    # lock unparseable and the pinned package missing.
-    if not all(f"{name}@{version}:" in synced for name, version in pinned):
-        return None
-    if rules.transform_text(synced) != synced:
-        return None
-    return synced
+    if not unresolved and "<<<<<<<" not in resolved and ">>>>>>>" not in resolved:
+        # Hunk resolution governs only the conflicted regions; re-derive
+        # every importer from the candidate manifests before judging it.
+        synced = _sync_lockfile_importers_to_manifests(
+            dst, resolved, ours, fallback=theirs, playwright=playwright)
+        if synced is not None:
+            answer = judged(synced)
+            if answer is not None:
+                return answer
+    # The fork's lock can be far enough behind that a hunk merge keeps stale
+    # records it still pins (a semver the branded tree already advanced).
+    # Re-derive the fork lock itself against the candidate manifests when the
+    # branded lock carries the exact version those manifests ask for: the
+    # branded side is the authority for that version, so this cannot adopt a
+    # fork-only version.  Any drift (a candidate asking for the fork's older
+    # version) stays fail-closed above.
+    if f"'@playwright/test@{playwright}':" in ours:
+        from_fork = _sync_lockfile_importers_to_manifests(dst, theirs, ours)
+        if from_fork is not None:
+            answer = judged(from_fork)
+            if answer is not None:
+                return answer
+    return None
 
 
 def _test_function_names(text: str) -> set[str]:

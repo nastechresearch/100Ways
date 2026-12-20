@@ -10514,34 +10514,40 @@ def test_owned_release_plane_takes_upstream_when_the_fork_dropped_its_symbols(tm
 
 
 def test_owned_release_plane_takes_fork_when_upstream_still_ships_retired_symbols(tmp_path):
-    """The fork owns the unsigned plane, so its sequencer wins over upstream's claim plane."""
+    """The fork's owned discovery helpers win over upstream's older AST copy.
+
+    ``scripts/releases/sequencer.py`` used to exercise this guard; upstream
+    adopted the fork's changes there, so the still-fork-owned discovery file
+    carries the same contract without pinning a retired whole-file take.
+    """
     rules = BrandingRules()
+    rel = "scripts/check_tool_discovery.py"
     upstream = (
-        "RECONCILE_R2_BUDGET_SECONDS = 1\n\n"
-        "def _reconcile_linux():\n    return None\n\n"
-        "def reconcile():\n    return None\n"
+        "def main():\n    return None\n\n"
+        "def module_registers_tools():\n    return None\n"
     )
     fork = (
-        "def reconcile():\n"
-        "    channel_releases.advance_termux_apt('x')\n"
-        "    return None\n"
+        "def main():\n    return None\n\n"
+        "def unreached_registrations():\n    return None\n"
     )
     for text in (upstream, fork):
         assert rules.transform_text(text) == text
 
     assert _resolve_owned_plane_whole_file(
-        upstream, fork, "scripts/releases/sequencer.py", str(tmp_path), rules
+        upstream, fork, rel, str(tmp_path), rules
     ) == fork
 
 
 def test_owned_release_plane_stays_fail_closed_when_an_anchor_is_missing(tmp_path):
     """A moving upstream tip must not let a half-recognised file be claimed."""
     rules = BrandingRules()
-    upstream = "def reconcile():\n    return None\n"
-    fork = "def reconcile():\n    return None\n"
+    rel = "scripts/check_tool_discovery.py"
+    upstream = "def main():\n    return None\n"
+    fork = "def main():\n    return None\n\n" \
+           "def unreached_registrations():\n    return None\n"
 
     assert _resolve_owned_plane_whole_file(
-        upstream, fork, "scripts/releases/sequencer.py", str(tmp_path), rules
+        upstream, fork, rel, str(tmp_path), rules
     ) is False
 
 
@@ -12001,6 +12007,65 @@ def test_the_fork_pin_plane_files_resolve_fork_side(tmp_path):
     assert "tests/scripts/test_windows_autoupdate_promotion.py" in (
         updates._FORK_PREFERRED_DIVERGENCE_FILES
     )
+
+
+_CURRENT_FORK_PREFERRED_FILES = (
+    ".github/workflows/install-e2e.yml",
+    ".github/workflows/skills-index-freshness.yml",
+    "scripts/releases/pick_tags.py",
+    "scripts/releases/waiver.py",
+    "tests/scripts/desktop_update/test_desktop_update_windows_commit_outcome.py",
+    "tests/scripts/desktop_update/test_desktop_update_windows_marker_ops.py",
+    "tests/scripts/install/test_windows_uia_buttons.py",
+    "tests/scripts/test_code_health_cli.py",
+    "tests/scripts/test_desktop_build_cache.py",
+    "tests/scripts/test_pooled_state_reset.py",
+    "tests/scripts/test_release_tag_sampling.py",
+    "tests/scripts/test_run_tests_parallel.py",
+)
+
+
+def test_current_release_plane_collisions_have_a_documented_answer():
+    """The 100Ways PR #231 run 50592279206 collision set is resolved by policy.
+
+    ``sequencer.py`` and ``install-e2e-run.yml`` no longer collide: upstream
+    adopted the fork's changes and the three-way replay is clean, so their
+    stale whole-file guards were retired.  Everything else in that run is a
+    fork-owned region: its hunks win, while non-conflicting upstream lines
+    still union in.  The lock keeps its own dedicated fail-closed resolver.
+    """
+    for rel in _CURRENT_FORK_PREFERRED_FILES:
+        assert rel in updates._FORK_PREFERRED_DIVERGENCE_FILES
+    assert "pnpm-lock.yaml" not in updates._FORK_PREFERRED_DIVERGENCE_FILES
+    assert "scripts/releases/sequencer.py" not in updates._FORK_AUTHORITATIVE_WHOLE_FILES
+    assert ".github/workflows/install-e2e-run.yml" not in updates._UPSTREAM_AUTHORITATIVE_WHOLE_FILES
+    assert "scripts/releases/sequencer.py" not in updates._RELEASE_PLANE_RECOGNIZERS
+    assert ".github/workflows/install-e2e-run.yml" not in updates._RELEASE_PLANE_RECOGNIZERS
+
+
+def test_a_currently_colliding_release_file_resolves_fork_side(tmp_path, monkeypatch):
+    """RED with the newly admitted file off the table (the exact CI failure),
+    GREEN with it on: the fork's hunk wins and upstream's addition still lands.
+    """
+    rel = "tests/scripts/test_release_tag_sampling.py"
+    dst, fork, hermes = _merge_tree(
+        tmp_path, _POLICY_COLLISION_TIP, _POLICY_COLLISION_FORK,
+        rel=rel, base_text=_MERGE_UPSTREAM_BASE)
+
+    saved = updates._FORK_PREFERRED_DIVERGENCE_FILES
+    monkeypatch.setattr(updates, "_FORK_PREFERRED_DIVERGENCE_FILES",
+                        tuple(p for p in saved if p != rel))
+    with pytest.raises(ForkDivergenceMergeError, match=rel):
+        reconcile_tree(dst, fork_root=fork, upstream_src=hermes)
+    monkeypatch.undo()
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+    assert unresolved == [] and fixed == [rel]
+    text = (Path(dst) / rel).read_text()
+    assert "def _reap(channel: str) -> None:" in text
+    assert "def _record(channel: str) -> None:" not in text
+    assert "AUDIT_DAYS = 30" in text
 
 
 def test_an_off_table_body_collision_still_fails_the_sync(tmp_path):
@@ -14406,7 +14471,7 @@ def test_r2_multipart_collision_keeps_the_branded_upstream_download(tmp_path):
 
 
 def test_e2e_desktop_core_collision_keeps_the_branded_sharded_shape(tmp_path):
-    """The fork's unsharded timeout-30 copy must not drop upstream's shard matrix."""
+    """The fork's static three-shard copy must not drop upstream's dynamic matrix."""
     rel = ".github/workflows/e2e-desktop-core.yml"
     base = (
         "  core:\n"
@@ -14416,22 +14481,25 @@ def test_e2e_desktop_core_collision_keeps_the_branded_sharded_shape(tmp_path):
     upstream = (
         "  core:\n"
         "    name: Desktop core E2E (Linux, ${{ matrix.shard }}/${{ strategy.job-total }})\n"
-        "    timeout-minutes: 40\n"
+        "    timeout-minutes: 30\n"
         "    strategy:\n"
         "      matrix:\n"
-        "        shard: [1, 2, 3]\n"
+        "        shard: ${{ fromJSON(inputs.specs != '' && '[1]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}\n"
     )
     fork = (
         "  core:\n"
         "    name: Desktop core E2E (Linux)\n"
-        "    timeout-minutes: 30\n"
+        "    timeout-minutes: 40\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        shard: [1, 2, 3]\n"
     )
     assert _merge_fork_edits(base, upstream, fork)[1] is True
     dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
     reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
     text = (Path(dst) / rel).read_text()
     assert text == upstream
-    assert "matrix.shard" in text and "timeout-minutes: 40" in text
+    assert "matrix.shard" in text and "timeout-minutes: 30" in text
 
 
 def test_native_collision_keeps_branded_expanded_first_use_set():
