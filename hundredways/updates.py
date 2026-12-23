@@ -13817,8 +13817,8 @@ def _dedupe_identical_lockfile_section_keys(
             # branded record is the one its manifests resolve to, so when the
             # preferred side supplies either copy, keep that one and drop the
             # other instead of failing over a duplicate pnpm would reject.
-            if (preferred is not None and key in preferred
-                    and (preferred_version_key is None or key == preferred_version_key)):
+            if (preferred is not None and preferred_version_key is not None
+                    and key == preferred_version_key and key in preferred):
                 wanted = "".join(
                     line for line in preferred[key] if line.strip()
                 ).rstrip() + "\n"
@@ -18772,7 +18772,11 @@ def _reconcile_signing_gated_workflow(dst: str) -> bool:
 
 _LANES_DEFAULT = "DEFAULT = frozenset(lane.name for lane in LANES if lane.default)\n"
 _LANES_CANARY = 'CANARY = frozenset(NAMES) - {"upgrade", "termux"}\n'
-_LANES_CANARY_FORK = 'CANARY = frozenset(NAMES) - {"upgrade"}\n'
+# Canaries never submit to Partner Center, and this fork has never had the
+# MS_STORE_* credentials it needs, so windows-store stays out of the canary
+# base too.  Termux still joins: its APT channel is part of what this fork
+# ships (upstream excludes it in its own canary base).
+_LANES_CANARY_FORK = 'CANARY = frozenset(NAMES) - {"upgrade", "windows-store"}\n'
 _LANES_DEFAULT_MARK = "# NasTech: every lane this fork can ship is on, signing or not."
 _LANES_DEFAULT_FORK = (
     _LANES_DEFAULT_MARK + "\n"
@@ -19083,24 +19087,38 @@ def _reconcile_unsigned_desktop_callers(dst: str) -> bool:
                 f"caller leg, so which leg to declare unsigned is ambiguous"
             )
         idx = job_lines[0]
-        found = None
-        insert_at = idx + 1
-        cursor = idx + 1
-        while cursor < len(lines):
-            line = lines[cursor]
-            if not line.strip():
+        # Scan the whole job block, not only the lines after ``jobs:``: the
+        # current upstream shape places ``skip-signed: true`` directly under
+        # ``with:`` (before ``tag:`` and ``jobs:``), and inserting a second
+        # declaration there would leave a duplicate key in the mapping.
+        start = idx
+        while start > 0:
+            candidate = lines[start - 1]
+            if candidate.strip() and len(candidate) - len(candidate.lstrip(" ")) <= 2:
                 break
-            if len(line) - len(line.lstrip(" ")) < 6:
+            start -= 1
+        end = idx + 1
+        while end < len(lines):
+            line = lines[end]
+            if line.strip() and len(line) - len(line.lstrip(" ")) <= 2:
                 break
-            if re.match(r"^      skip-signed:", line):
-                found = cursor
-                break
-            if re.match(r"^      skip-tests:", line):
-                insert_at = cursor + 1
-            cursor += 1
-        if found is not None:
-            lines[found] = "      skip-signed: true\n"
+            end += 1
+        found = [cursor for cursor in range(start, end)
+                 if re.match(r"^      skip-signed:", lines[cursor])]
+        if found:
+            lines[found[0]] = "      skip-signed: true\n"
+            for duplicate in reversed(found[1:]):
+                del lines[duplicate]
         else:
+            insert_at = idx + 1
+            skip_tests = [cursor for cursor in range(start, end)
+                          if re.match(r"^      skip-tests:", lines[cursor])]
+            jobs = [cursor for cursor in range(start, end)
+                    if re.match(r"^      jobs:", lines[cursor])]
+            if skip_tests:
+                insert_at = skip_tests[0] + 1
+            elif jobs:
+                insert_at = jobs[0] + 1
             lines.insert(insert_at, "      skip-signed: true\n")
     text = "".join(lines)
     callers = set(_CALLER_JOB_RE.findall(text))
