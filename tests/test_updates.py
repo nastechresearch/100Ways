@@ -9551,7 +9551,9 @@ def test_signing_gated_defaults_keep_termux_on_the_canary_set(tmp_path):
     )
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is True
     text = lanes.read_text(encoding="utf-8")
-    assert 'CANARY = frozenset(NAMES) - {"upgrade"}\n' in text
+    # Fork contract (PR #289): Termux stays on the canary set, while upgrade and
+    # windows-store stay out -- canaries never submit to Partner Center.
+    assert 'CANARY = frozenset(NAMES) - {"upgrade", "windows-store"}\n' in text
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is False
 
 
@@ -9643,7 +9645,9 @@ def test_signing_gated_defaults_tolerate_reformatted_canary_anchor(tmp_path):
     )
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is True
     text = lanes.read_text(encoding="utf-8")
-    assert 'CANARY = frozenset(NAMES) - {"upgrade"}\n' in text
+    # Same fork canary contract as the un-reformatted anchor: Termux on,
+    # upgrade and windows-store out.
+    assert 'CANARY = frozenset(NAMES) - {"upgrade", "windows-store"}\n' in text
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is False
 
 
