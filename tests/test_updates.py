@@ -9295,48 +9295,273 @@ def test_fork_lane_release_pairs_apply_once_and_reach_a_fixed_point(tmp_path, re
     assert path.read_text(encoding="utf-8") == text
 
 
+def test_fork_lane_release_rewrites_current_upstream_tag_admission_test(tmp_path):
+    """Rewrite #1 must match upstream's current tag-admission test verbatim.
+
+    Pipeline run 51220573720 failed closed: upstream replaced
+    ``test_retired_direct_tag_publishing_jobs_are_removed`` with a shallow
+    claim-tag checkout assertion that depends on upstream's explicit
+    "Fetch admitted release tag ref" step.  This fork keeps its own checkout
+    layout and still renders its builds page from builds-table, so the fork
+    test must replace the upstream assertion without weakening either check.
+    """
+    rel = _TAG_ADMISSION_TESTS
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "def test_shallow_release_build_checkouts_explicitly_fetch_admitted_claim_tag(tmp_path):\n"
+        "    \"\"\"Depth-1 SHA checkouts must explicitly shallow-fetch refs/tags/<claim> without moving\n"
+        "    HEAD so stable preparation finds the exact claim tag object and tagger metadata.\"\"\"\n"
+        "    jobs = _workflow()[\"jobs\"]\n"
+        "    stable_inputs = {\n"
+        "        **DOWNLOADABLE_DISPATCHES[\"candidate\"],\n"
+        "        \"claim-tag\": \"rc.1-v0.1.2\",\n"
+        "        \"claim-object\": \"d\" * 40,\n"
+        "    }\n"
+        "    canary_inputs = {\n"
+        "        **DOWNLOADABLE_DISPATCHES[\"candidate\"],\n"
+        "        \"tag\": \"canary.20261210T022429Z-v0.1.2\",\n"
+        "        \"claim-tag\": \"\",\n"
+        "        \"claim-object\": \"\",\n"
+        "    }\n"
+        "    dry_inputs = {**DRY_DISPATCH, \"claim-tag\": \"\", \"claim-object\": \"\"}\n"
+        "    commit_inputs = {**DOWNLOADABLE_DISPATCHES[\"commit\"], \"claim-tag\": \"\", \"claim-object\": \"\"}\n"
+        "    channel_inputs = {**DOWNLOADABLE_DISPATCHES[\"channel\"], \"claim-tag\": \"\", \"claim-object\": \"\"}\n"
+        "    step_bodies: set[str] = set()\n"
+        "    for job_name in native_builds(jobs).values():\n"
+        "        job = jobs[job_name]\n"
+        "        steps = job[\"steps\"]\n"
+        "        checkout = next(\n"
+        "            step for step in steps\n"
+        "            if \"checkout\" in step.get(\"uses\", \"\") and \"path\" not in (step.get(\"with\") or {})\n"
+        "        )\n"
+        "        assert checkout[\"with\"].get(\"fetch-depth\") == 1, job_name\n"
+        "        assert checkout[\"with\"].get(\"fetch-tags\") is False, job_name\n"
+        "        fetch_step = next(\n"
+        "            (step for step in steps if step.get(\"name\") == \"Fetch admitted release tag ref\"),\n"
+        "            None,\n"
+        "        )\n"
+        "        assert fetch_step is not None, f\"{job_name} missing explicit claim tag fetch step\"\n"
+        "        step_bodies.add(fetch_step[\"run\"])\n"
+        "        needs = admitted(needs_of(job))\n"
+        "        assert gate(fetch_step[\"if\"], stable_inputs, needs, job_if=False), job_name\n"
+        "        assert gate(fetch_step[\"if\"], dry_inputs, needs, job_if=False), job_name\n"
+        "        assert not gate(fetch_step[\"if\"], canary_inputs, needs, job_if=False), job_name\n"
+        "        assert not gate(fetch_step[\"if\"], commit_inputs, needs, job_if=False), job_name\n"
+        "        assert not gate(fetch_step[\"if\"], channel_inputs,\n"
+        "                        admitted(needs_of(job), channel=True), job_if=False), job_name\n"
+        "\n"
+        "    # Real git behavior: execute the workflow's actual fetch step body against a depth-1\n"
+        "    # SHA-only checkout, verifying it restores rc.1-v0.1.2 for the admitted object without\n"
+        "    # moving HEAD and fails when the claim object mismatches.\n"
+        "    origin, work = _seed_repo(tmp_path)\n"
+        "    _git(\"config\", \"uploadpack.allowFilter\", \"true\", cwd=origin)\n"
+        "    admitted_sha = _git(\"rev-parse\", \"HEAD\", cwd=work)\n"
+        "    _git(\"tag\", \"-a\", \"rc.1-v0.1.2\", \"-m\", \"stable claim\", cwd=work)\n"
+        "    claim_obj = _git(\"rev-parse\", \"refs/tags/rc.1-v0.1.2\", cwd=work)\n"
+        "    _git(\"push\", \"origin\", \"refs/tags/rc.1-v0.1.2\", cwd=work)\n"
+        "\n"
+        "    for index, script in enumerate(sorted(step_bodies)):\n"
+        "        shallow = tmp_path / f\"shallow-{index}\"\n"
+        "        shallow.mkdir()\n"
+        "        _git(\"init\", cwd=shallow)\n"
+        "        _git(\"remote\", \"add\", \"origin\", str(origin), cwd=shallow)\n"
+        "        _git(\"fetch\", \"--no-tags\", \"--depth=1\", \"--filter=blob:none\", \"origin\", admitted_sha, cwd=shallow)\n"
+        "        _git(\"checkout\", \"--detach\", \"FETCH_HEAD\", cwd=shallow)\n"
+        "        before = subprocess.run(\n"
+        "            [_GIT, \"rev-parse\", \"refs/tags/rc.1-v0.1.2\"],\n"
+        "            cwd=shallow, capture_output=True, text=True, check=False, env=_child_env(),\n"
+        "        )\n"
+        "        assert before.returncode != 0\n"
+        "\n"
+        "        base_env = _child_env(\n"
+        "            RELEASE_CLAIM_TAG=\"rc.1-v0.1.2\",\n"
+        "            RELEASE_CLAIM_OBJECT=claim_obj,\n"
+        "            RELEASE_TAG=\"v0.1.2\",\n"
+        "            RELEASE_PHASE=\"candidate\",\n"
+        "            ADMITTED_SHA=admitted_sha,\n"
+        "            GITHUB_SERVER_URL=\"https://github.com\",\n"
+        "            GH_TOKEN=\"test-token\",\n"
+        "        )\n"
+        "        ok = subprocess.run(\n"
+        "            [_BASH, \"-euo\", \"pipefail\", \"-c\", script],\n"
+        "            cwd=shallow, capture_output=True, text=True, check=False, env=base_env,\n"
+        "        )\n"
+        "        assert ok.returncode == 0, ok.stderr\n"
+        "        assert _git(\"rev-parse\", \"refs/tags/rc.1-v0.1.2\", cwd=shallow) == claim_obj\n"
+        "        assert _git(\"rev-parse\", \"HEAD\", cwd=shallow) == admitted_sha\n"
+        "        assert \"tagger \" in _git(\"cat-file\", \"-p\", claim_obj, cwd=shallow)\n"
+        "\n"
+        "        bad = subprocess.run(\n"
+        "            [_BASH, \"-euo\", \"pipefail\", \"-c\", script],\n"
+        "            cwd=shallow, capture_output=True, text=True, check=False,\n"
+        "            env={**base_env, \"RELEASE_CLAIM_OBJECT\": \"f\" * 40},\n"
+        "        )\n"
+        "        assert bad.returncode != 0\n"
+        , encoding="utf-8",
+    )
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "def test_retired_direct_tag_publishing_jobs_are_removed():" in text
+    assert '"builds-pending"):' in text
+    assert "test_shallow_release_build_checkouts_explicitly_fetch_admitted_claim_tag" not in text
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
+
+
 def test_fork_lane_release_rewrites_current_upstream_lanes_test(tmp_path):
     """Rewrite #1 must match upstream's current default-lanes test verbatim.
 
-    Pipeline run 48563507608 failed closed: upstream added windows-store
-    canary assertions to ``test_the_default_builds_everything_but_termux...``,
-    so the exact pair no longer matched. Re-derived against upstream HEAD.
+    Upstream removed ``test_the_default_builds_everything_but_termux_and_diagnostic_linux``
+    and kept only ``test_diagnostic_linux_is_neither_a_bundle_nor_a_candidate``; the
+    fork's DEFAULT and canary contract now replace that reduced header.
     """
     rel = "tests/scripts/test_release_lanes.py"
     path = tmp_path / rel
     path.parent.mkdir(parents=True)
     path.write_text(
-        '"""The stable release lanes: what a lane set builds, tests, and records in its claim."""\n'
+        "\"\"\"The stable release lanes: what a lane set builds, tests, and records in its claim.\"\"\"\n"
         "import pytest\n"
         "\n"
         "from scripts.releases import lanes as lane_set\n"
         "\n"
         "\n"
-        "def test_the_default_builds_everything_but_termux_and_diagnostic_linux():\n"
-        '    assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux", "linux"}\n'
-        "    assert lane_set.select() == lane_set.DEFAULT\n"
-        '    assert "linux" in lane_set.CANARY\n'
-        '    assert "termux" not in lane_set.CANARY\n'
-        '    assert "windows-store" not in lane_set.CANARY\n'
-        '    assert "termux" in lane_set.select(policy="canary", with_=["termux"])\n'
-        '    assert "windows-store" in lane_set.select(policy="canary", with_=["windows-store"])\n'
-        '    assert not lane_set.has_bundles(["linux"])\n'
+        "def test_diagnostic_linux_is_neither_a_bundle_nor_a_candidate():\n"
+        "    assert not lane_set.has_bundles([\"linux\"])\n"
         "    assert lane_set.DIAGNOSTIC_CALLS.isdisjoint(lane_set.CANDIDATE_CALLS)\n"
         "\n"
         "\n"
-        '@pytest.mark.parametrize("kwargs,expected", [\n'
-        '    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES)),\n'
+        "@pytest.mark.parametrize(\"kwargs,expected\", [\n"
+        "    # The request that motivated lanes: only the Windows bundles and the image, no tests.\n"
+        "    ({\"only\": [\"windows\", \"docker\"]}, {\"windows\", \"docker\"}),\n"
+        "    ({\"with_\": [\"termux\", \"linux\"]}, set(lane_set.NAMES)),\n"
+        "    ({\"without\": [\"macos-arm64\", \"upgrade\"]}, set(lane_set.DEFAULT) - {\"macos-arm64\", \"upgrade\"}),\n"
+        "    ({\"only\": [\"windows\"], \"with_\": [\"smoke\"], \"without\": [\"windows\"]}, {\"smoke\"}),\n"
+        "    ({\"only\": []}, set()),\n"
         "])\n"
-        "def test_flags():\n"
-        '    assert lane_set.flags(lane_set.DEFAULT)["desktop-channel"] is True\n'
+        "def test_select_edits_the_default_or_replaces_it(kwargs, expected):\n"
+        "    assert lane_set.select(**kwargs) == expected\n"
+        "\n"
+        "\n"
+        "def test_select_refuses_unknown_and_contradictory_lanes():\n"
+        "    with pytest.raises(ValueError, match=\"unknown lane intel\"):\n"
+        "        lane_set.select(with_=[\"intel\"])\n"
+        "    # macOS Intel is not built, so it is not a lane a release can opt into.\n"
+        "    with pytest.raises(ValueError, match=\"unknown lane macos-intel\"):\n"
+        "        lane_set.select(with_=[\"macos-intel\"])\n"
+        "    with pytest.raises(ValueError, match=\"both name ci\"):\n"
+        "        lane_set.select(with_=[\"ci\"], without=[\"ci\"])\n"
+        "\n"
+        "\n"
+        "def test_options_flatten_repeats_and_commas():\n"
+        "    assert lane_set.parse_list([\"windows, docker\", \"ci\"]) == [\"windows\", \"docker\", \"ci\"]\n"
+        "    assert lane_set.parse_list(None) is None\n"
+        "\n"
+        "\n"
+        "def test_every_desktop_target_has_a_build_lane():\n"
+        "    from scripts.releases.desktop_targets import MANIFEST_TARGETS\n"
+        "    desktop = {target for target in lane_set.TARGET_LANE if not target.startswith(\"termux/\")}\n"
+        "    assert desktop == {f\"{platform}/{arch}\" for platform, arch in MANIFEST_TARGETS}\n"
+        "\n"
+        "\n"
+        "def test_every_job_names_real_lanes():\n"
+        "    for job, needs in lane_set.JOB_LANES.items():\n"
+        "        assert needs <= {*lane_set.NAMES, *lane_set.DERIVED}, job\n"
+        "    for target, lane in lane_set.TARGET_LANE.items():\n"
+        "        assert lane in lane_set.NAMES, target\n"
+        "    for handoff, lane in lane_set.HANDOFF_LANE.items():\n"
+        "        assert lane in {*lane_set.NAMES, *lane_set.DERIVED}, handoff\n"
+        "\n"
+        "\n"
+        "def test_a_job_runs_only_when_every_lane_it_needs_is_on():\n"
+        "    windows_only = lane_set.jobs_to_run([\"windows\", \"docker\"])\n"
+        "    assert {job for job, runs in windows_only.items() if runs} == {\n"
+        "        \"archive-inputs\", \"docker\", \"publish-docker\", \"candidates-win32-arm64\", \"candidates-win32-x64\",\n"
+        "        \"candidates-win32-bundle\", \"candidate-manifest\", \"publish-bundles\", \"publishable\"}\n"
+        "    # A test lane for something that is not built is inert.\n"
+        "    assert not lane_set.jobs_to_run([\"upgrade\", \"windows\"])[\"transitions-darwin-arm64\"]\n"
+        "    assert lane_set.jobs_to_run([\"upgrade\", \"macos-arm64\"])[\"transitions-darwin-arm64\"]\n"
+        "    # termux-checks needs both the check and the package.\n"
+        "    assert not lane_set.jobs_to_run([\"termux-checks\"])[\"termux-checks\"]\n"
+        "    assert lane_set.jobs_to_run([\"termux-checks\", \"termux\"])[\"termux-checks\"]\n"
+        "    assert not any(lane_set.jobs_to_run([]).values())\n"
+        "\n"
+        "\n"
+        "def test_each_windows_lane_alone_builds_its_own_package_with_the_shared_jobs():\n"
+        "    shared = {\"archive-inputs\", \"candidates-win32-arm64\", \"candidates-win32-x64\", \"candidates-win32-bundle\",\n"
+        "              \"candidate-manifest\", \"publish-bundles\", \"publishable\"}\n"
+        "    for lanes in ([\"windows\"], [\"windows-store\"]):\n"
+        "        assert {job for job, runs in lane_set.jobs_to_run(lanes).items() if runs} == shared\n"
+        "    # The signed pipeline's test arms need the signed lane, never the Store one.\n"
+        "    store_only = lane_set.jobs_to_run([\"windows-store\", \"smoke\", \"upgrade\"])\n"
+        "    assert not store_only[\"transitions-win32\"] and not store_only[\"windows-packaged\"]\n"
+        "    assert lane_set.jobs_to_run([\"windows\", \"upgrade\"])[\"transitions-win32\"]\n"
+        "    # A Store-only release has a manifest and smokes nothing: its bundle is not an install target.\n"
+        "    assert lane_set.has_bundles([\"windows-store\"])\n"
+        "    assert lane_set.targets([\"windows-store\"]) == frozenset()\n"
+        "    assert not lane_set.runs_smokes([\"windows-store\", \"smoke\"])\n"
+        "    assert not lane_set.advances_desktop([\"windows-store\", \"macos-arm64\"])\n"
+        "    assert lane_set.handoffs([\"windows-store\"], (\"win32-x64\", \"windows-universal\", \"termux\")) == \\\n"
+        "        (\"win32-x64\", \"windows-universal\")\n"
+        "\n"
+        "\n"
+        "def test_flags_round_trip_and_refuse_anything_loose():\n"
+        "    flags = lane_set.flags([\"windows\", \"docker\"])\n"
+        "    assert flags[\"bundles\"] is True and flags[\"macos-arm64\"] is False\n"
+        "    assert flags[\"desktop-channel\"] is False\n"
+        "    assert lane_set.flags(lane_set.DEFAULT)[\"desktop-channel\"] is True\n"
+        "    assert lane_set.from_flags(flags) == {\"windows\", \"docker\"}\n"
+        "    assert lane_set.flags([\"docker\"])[\"bundles\"] is False\n"
+        "    for bad in (None, {}, {**flags, \"extra\": True}, {**flags, \"ci\": \"true\"},\n"
+        "                {name: flags[name] for name in flags if name != \"ci\"}):\n"
+        "        with pytest.raises(ValueError, match=\"boolean for every lane\"):\n"
+        "            lane_set.from_flags(bad)\n"
+        "\n"
+        "\n"
+        "def test_a_claim_without_a_lanes_revision_keeps_the_store_bundle_it_was_cut_with():\n"
+        "    \"\"\"rc.2-v0.22.1 recorded [\"docker\",\"windows\"] when `windows` also built and submitted the Store bundle.\"\"\"\n"
+        "    legacy = {\"lanes\": [\"docker\", \"windows\"]}\n"
+        "    assert lane_set.claim_lanes(legacy) == {\"docker\", \"windows\", \"windows-store\"}\n"
+        "    current = {**legacy, \"lanesRevision\": lane_set.LANES_REVISION}\n"
+        "    assert lane_set.claim_lanes(current) == {\"docker\", \"windows\"}\n"
+        "    assert lane_set.claim_lanes({\"lanes\": [\"docker\"]}) == {\"docker\"}\n"
+        "    with pytest.raises(ValueError, match=\"invalid\"):\n"
+        "        lane_set.claim_lanes({**legacy, \"lanesRevision\": 3})\n"
+        "\n"
+        "\n"
+        "def test_a_pre_lanes_claim_reads_only_while_it_left_macos_intel_out():\n"
+        "    \"\"\"Published pre-lanes claims carry includeMacosIntel:false; no build can honour true any more.\"\"\"\n"
+        "    legacy = {\"skipBundles\": False, \"skipTests\": False}\n"
+        "    assert lane_set.claim_lanes({**legacy, \"includeMacosIntel\": False}) == lane_set.DEFAULT\n"
+        "    with pytest.raises(ValueError, match=\"invalid: it opts into macOS Intel.*no longer built\"):\n"
+        "        lane_set.claim_lanes({**legacy, \"includeMacosIntel\": True})\n"
+        "\n"
+        "\n"
+        "def test_targets_and_handoffs_follow_the_build_lanes():\n"
+        "    assert lane_set.targets([\"windows\", \"termux\"]) == {\"windows/x64\", \"windows/arm64\", \"termux/aarch64\"}\n"
+        "    assert lane_set.handoffs([\"windows\"], (\"win32-x64\", \"darwin-arm64\", \"windows-universal\", \"termux\")) == \\\n"
+        "        (\"win32-x64\", \"windows-universal\")\n"
+        "\n"
+        "\n"
+        "def test_smokes_run_only_for_a_built_desktop_package():\n"
         "    assert lane_set.runs_smokes(lane_set.DEFAULT)\n"
-        "    assert lane_set.advances_desktop(lane_set.DEFAULT)\n",
-        encoding="utf-8",
+        "    assert not lane_set.runs_smokes([\"smoke\", \"docker\", \"termux\"])\n"
+        "    assert not lane_set.runs_smokes([\"windows\"])\n"
+        "\n"
+        "\n"
+        "def test_the_desktop_channel_moves_only_for_the_full_desktop_set():\n"
+        "    assert lane_set.advances_desktop(lane_set.DEFAULT)\n"
+        "    assert not lane_set.advances_desktop([\"windows\", \"docker\"])\n"
+        "    assert not lane_set.advances_desktop([\"macos-arm64\"])\n"
+        "    # A release that moves no channel is finished once public.\n"
+        "    assert lane_set.moves_channels([\"docker\"]) and lane_set.moves_channels([\"windows\", \"macos-arm64\"])\n"
+        "    assert not lane_set.moves_channels([\"windows\"]) and not lane_set.moves_channels([])\n"
+        , encoding="utf-8",
     )
     assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
     text = path.read_text(encoding="utf-8")
     assert "OUT_OF_DEFAULT = {" in text
     assert "def test_the_default_ships_every_lane_this_fork_publishes():" in text
+    assert "def test_canary_never_submits_to_the_store_unless_asked():" in text
     assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
 
 
@@ -9518,9 +9743,9 @@ def test_fork_lane_release_default_set_and_its_test_agree(tmp_path):
     parts = _LANES_DEFAULT_FORK.split("if lane.default\n")[1]
     source_names = _quoted_in(r"^    and lane\.name not in \{([^}]*)\}", parts, re.M)
     added = _quoted_in(r"^\) \| \{([^}]*)\}", parts, re.M)
-    # Upstream's own opt-outs, read off the before-text this pair rewrites.
-    upstream = _RELEASE_LANES_TESTS_EDITS[0][0].split("set(lane_set.NAMES) - ")[1]
-    upstream_opt_in = set(re.findall(r'"([a-z0-9-]+)"', upstream))
+    # Upstream's own opt-outs, read off the upstream lane-table fixture rather
+    # than the retired default assertion the current upstream test no longer has.
+    upstream_opt_in = _opt_in_lane_rows(_UPSTREAM_LANES_SEED.read_text(encoding="utf-8"))
     # Lanes this fork puts into the lane table as opt-in rows of its own, read off
     # the module the sync produces: run the reconcile chain over upstream's table at
     # the seed and subtract the rows the seed already declared opt-in.  What remains

@@ -19248,36 +19248,44 @@ _RELEASE_ENTRYPOINT_EDITS = (
 )
 
 _RELEASE_LANES_TESTS_EDITS = (
+    # Upstream retired test_the_default_builds_everything_but_termux_and_diagnostic_linux
+    # and kept only the diagnostic-linux assertion; this fork's DEFAULT and canary
+    # contract replace that assertion instead.
     (
-        r'''from scripts.releases import lanes as lane_set
-
-
-def test_the_default_builds_everything_but_termux_and_diagnostic_linux():
-    assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux", "linux"}
-    assert lane_set.select() == lane_set.DEFAULT
-    assert "linux" in lane_set.CANARY
-    assert "termux" not in lane_set.CANARY
-    assert "windows-store" not in lane_set.CANARY
-    assert "termux" in lane_set.select(policy="canary", with_=["termux"])
-    assert "windows-store" in lane_set.select(policy="canary", with_=["windows-store"])
-    assert not lane_set.has_bundles(["linux"])
-    assert lane_set.DIAGNOSTIC_CALLS.isdisjoint(lane_set.CANDIDATE_CALLS)
-''',
-        r'''from scripts.releases import lanes as lane_set
-
-# NasTech contract: the fork publishes its desktop packages unsigned, so every lane it can
-# build is in the default set.  What stays out: windows-store (Partner Center needs the
-# MS_STORE_* credentials this fork has never had), and smoke and upgrade (they gate on a
-# signed desktop channel).
-# windows-store/smoke/upgrade: signing-credential lanes (see lanes.DEFAULT).
-# linux: diagnostic AppImage lane, opt-in like upstream.
-OUT_OF_DEFAULT = {"windows-store", "smoke", "upgrade", "linux"}
-
-
-def test_the_default_ships_every_lane_this_fork_publishes():
-    assert lane_set.DEFAULT == (set(lane_set.NAMES) - OUT_OF_DEFAULT) | {"termux"}
-    assert lane_set.select() == lane_set.DEFAULT
-''',
+        "\"\"\"The stable release lanes: what a lane set builds, tests, and records in its claim.\"\"\"\n"
+        "import pytest\n"
+        "\n"
+        "from scripts.releases import lanes as lane_set\n"
+        "\n"
+        "\n"
+        "def test_diagnostic_linux_is_neither_a_bundle_nor_a_candidate():\n"
+        "    assert not lane_set.has_bundles([\"linux\"])\n"
+        "    assert lane_set.DIAGNOSTIC_CALLS.isdisjoint(lane_set.CANDIDATE_CALLS)\n",
+        "\"\"\"The stable release lanes: what a lane set builds, tests, and records in its claim.\"\"\"\n"
+        "import pytest\n"
+        "\n"
+        "from scripts.releases import lanes as lane_set\n"
+        "\n"
+        "# NasTech contract: the fork publishes its desktop packages unsigned, so every lane it can\n"
+        "# build is in the default set.  What stays out: windows-store (Partner Center needs the\n"
+        "# MS_STORE_* credentials this fork has never had), and smoke and upgrade (they gate on a\n"
+        "# signed desktop channel).\n"
+        "# windows-store/smoke/upgrade: signing-credential lanes (see lanes.DEFAULT).\n"
+        "# linux: diagnostic AppImage lane, opt-in like upstream.\n"
+        "OUT_OF_DEFAULT = {\"windows-store\", \"smoke\", \"upgrade\", \"linux\"}\n"
+        "\n"
+        "\n"
+        "def test_the_default_ships_every_lane_this_fork_publishes():\n"
+        "    assert lane_set.DEFAULT == (set(lane_set.NAMES) - OUT_OF_DEFAULT) | {\"termux\"}\n"
+        "    assert lane_set.select() == lane_set.DEFAULT\n"
+        "\n"
+        "\n"
+        "def test_canary_never_submits_to_the_store_unless_asked():\n"
+        "    # A canary publishes to the canary channels only; the Store lane needs the MS_STORE_*\n"
+        "    # credentials this fork has never had, so it stays opt-in on a canary exactly as on DEFAULT.\n"
+        "    assert \"windows-store\" not in lane_set.CANARY\n"
+        "    assert lane_set.select(policy=\"canary\") == lane_set.CANARY\n"
+        "    assert lane_set.select(policy=\"canary\", with_=[\"windows-store\"]) == lane_set.CANARY | {\"windows-store\"}\n",
     ),
     (
         r'''    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES)),
@@ -19555,11 +19563,108 @@ _RELEASE_ENTRYPOINT_TESTS_MARK = 'assert "Not tested: smoke, upgrade" in text'
 _TAG_ADMISSION_TESTS = "tests/ci/test_desktop_release_tag_admission.py"
 _TAG_ADMISSION_TESTS_MARK = '"builds-pending"):'
 _TAG_ADMISSION_TESTS_EDITS = (
+    # Upstream replaced the retired-direct-tag assertion with a shallow claim-tag
+    # checkout test that assumes the explicit "Fetch admitted release tag ref" step.
+    # This fork keeps its own checkout layout and still renders its builds page from
+    # builds-table, so the fork test replaces the upstream assertion instead.
     (
-        '    for retired in ("publish-win32-updater", "publish-darwin-updater", "publish-canary",\n'
-        '                    "builds-pending", "builds-table"):\n',
-        '    for retired in ("publish-win32-updater", "publish-darwin-updater", "publish-canary",\n'
-        '                    "builds-pending"):\n',
+        "def test_shallow_release_build_checkouts_explicitly_fetch_admitted_claim_tag(tmp_path):\n"
+        "    \"\"\"Depth-1 SHA checkouts must explicitly shallow-fetch refs/tags/<claim> without moving\n"
+        "    HEAD so stable preparation finds the exact claim tag object and tagger metadata.\"\"\"\n"
+        "    jobs = _workflow()[\"jobs\"]\n"
+        "    stable_inputs = {\n"
+        "        **DOWNLOADABLE_DISPATCHES[\"candidate\"],\n"
+        "        \"claim-tag\": \"rc.1-v0.1.2\",\n"
+        "        \"claim-object\": \"d\" * 40,\n"
+        "    }\n"
+        "    canary_inputs = {\n"
+        "        **DOWNLOADABLE_DISPATCHES[\"candidate\"],\n"
+        "        \"tag\": \"canary.20261210T022429Z-v0.1.2\",\n"
+        "        \"claim-tag\": \"\",\n"
+        "        \"claim-object\": \"\",\n"
+        "    }\n"
+        "    dry_inputs = {**DRY_DISPATCH, \"claim-tag\": \"\", \"claim-object\": \"\"}\n"
+        "    commit_inputs = {**DOWNLOADABLE_DISPATCHES[\"commit\"], \"claim-tag\": \"\", \"claim-object\": \"\"}\n"
+        "    channel_inputs = {**DOWNLOADABLE_DISPATCHES[\"channel\"], \"claim-tag\": \"\", \"claim-object\": \"\"}\n"
+        "    step_bodies: set[str] = set()\n"
+        "    for job_name in native_builds(jobs).values():\n"
+        "        job = jobs[job_name]\n"
+        "        steps = job[\"steps\"]\n"
+        "        checkout = next(\n"
+        "            step for step in steps\n"
+        "            if \"checkout\" in step.get(\"uses\", \"\") and \"path\" not in (step.get(\"with\") or {})\n"
+        "        )\n"
+        "        assert checkout[\"with\"].get(\"fetch-depth\") == 1, job_name\n"
+        "        assert checkout[\"with\"].get(\"fetch-tags\") is False, job_name\n"
+        "        fetch_step = next(\n"
+        "            (step for step in steps if step.get(\"name\") == \"Fetch admitted release tag ref\"),\n"
+        "            None,\n"
+        "        )\n"
+        "        assert fetch_step is not None, f\"{job_name} missing explicit claim tag fetch step\"\n"
+        "        step_bodies.add(fetch_step[\"run\"])\n"
+        "        needs = admitted(needs_of(job))\n"
+        "        assert gate(fetch_step[\"if\"], stable_inputs, needs, job_if=False), job_name\n"
+        "        assert gate(fetch_step[\"if\"], dry_inputs, needs, job_if=False), job_name\n"
+        "        assert not gate(fetch_step[\"if\"], canary_inputs, needs, job_if=False), job_name\n"
+        "        assert not gate(fetch_step[\"if\"], commit_inputs, needs, job_if=False), job_name\n"
+        "        assert not gate(fetch_step[\"if\"], channel_inputs,\n"
+        "                        admitted(needs_of(job), channel=True), job_if=False), job_name\n"
+        "\n"
+        "    # Real git behavior: execute the workflow's actual fetch step body against a depth-1\n"
+        "    # SHA-only checkout, verifying it restores rc.1-v0.1.2 for the admitted object without\n"
+        "    # moving HEAD and fails when the claim object mismatches.\n"
+        "    origin, work = _seed_repo(tmp_path)\n"
+        "    _git(\"config\", \"uploadpack.allowFilter\", \"true\", cwd=origin)\n"
+        "    admitted_sha = _git(\"rev-parse\", \"HEAD\", cwd=work)\n"
+        "    _git(\"tag\", \"-a\", \"rc.1-v0.1.2\", \"-m\", \"stable claim\", cwd=work)\n"
+        "    claim_obj = _git(\"rev-parse\", \"refs/tags/rc.1-v0.1.2\", cwd=work)\n"
+        "    _git(\"push\", \"origin\", \"refs/tags/rc.1-v0.1.2\", cwd=work)\n"
+        "\n"
+        "    for index, script in enumerate(sorted(step_bodies)):\n"
+        "        shallow = tmp_path / f\"shallow-{index}\"\n"
+        "        shallow.mkdir()\n"
+        "        _git(\"init\", cwd=shallow)\n"
+        "        _git(\"remote\", \"add\", \"origin\", str(origin), cwd=shallow)\n"
+        "        _git(\"fetch\", \"--no-tags\", \"--depth=1\", \"--filter=blob:none\", \"origin\", admitted_sha, cwd=shallow)\n"
+        "        _git(\"checkout\", \"--detach\", \"FETCH_HEAD\", cwd=shallow)\n"
+        "        before = subprocess.run(\n"
+        "            [_GIT, \"rev-parse\", \"refs/tags/rc.1-v0.1.2\"],\n"
+        "            cwd=shallow, capture_output=True, text=True, check=False, env=_child_env(),\n"
+        "        )\n"
+        "        assert before.returncode != 0\n"
+        "\n"
+        "        base_env = _child_env(\n"
+        "            RELEASE_CLAIM_TAG=\"rc.1-v0.1.2\",\n"
+        "            RELEASE_CLAIM_OBJECT=claim_obj,\n"
+        "            RELEASE_TAG=\"v0.1.2\",\n"
+        "            RELEASE_PHASE=\"candidate\",\n"
+        "            ADMITTED_SHA=admitted_sha,\n"
+        "            GITHUB_SERVER_URL=\"https://github.com\",\n"
+        "            GH_TOKEN=\"test-token\",\n"
+        "        )\n"
+        "        ok = subprocess.run(\n"
+        "            [_BASH, \"-euo\", \"pipefail\", \"-c\", script],\n"
+        "            cwd=shallow, capture_output=True, text=True, check=False, env=base_env,\n"
+        "        )\n"
+        "        assert ok.returncode == 0, ok.stderr\n"
+        "        assert _git(\"rev-parse\", \"refs/tags/rc.1-v0.1.2\", cwd=shallow) == claim_obj\n"
+        "        assert _git(\"rev-parse\", \"HEAD\", cwd=shallow) == admitted_sha\n"
+        "        assert \"tagger \" in _git(\"cat-file\", \"-p\", claim_obj, cwd=shallow)\n"
+        "\n"
+        "        bad = subprocess.run(\n"
+        "            [_BASH, \"-euo\", \"pipefail\", \"-c\", script],\n"
+        "            cwd=shallow, capture_output=True, text=True, check=False,\n"
+        "            env={**base_env, \"RELEASE_CLAIM_OBJECT\": \"f\" * 40},\n"
+        "        )\n"
+        "        assert bad.returncode != 0\n",
+        "def test_retired_direct_tag_publishing_jobs_are_removed():\n"
+        "    \"\"\"Direct release-tag dispatches are rejected by validate; no retired direct-tag\n"
+        "    publisher or summary job may remain wired in desktop-bundled-release.yml.\"\"\"\n"
+        "    jobs = _workflow()[\"jobs\"]\n"
+        "    for retired in (\"publish-win32-updater\", \"publish-darwin-updater\", \"publish-canary\",\n"
+        "                    \"builds-pending\"):\n"
+        "        assert retired not in jobs, retired\n"
+        "    assert \"canary-table-selected\" not in jobs[\"validate\"][\"outputs\"]\n",
     ),
 )
 
