@@ -13166,6 +13166,23 @@ _FORK_PREFERRED_DIVERGENCE_FILES = (
     "tests/scripts/test_pooled_state_reset.py",
     "tests/scripts/test_release_tag_sampling.py",
     "tests/scripts/test_run_tests_parallel.py",
+    # Upstream's 0e1d5da0 window edited or deleted the same release-plane
+    # regions this fork had already trimmed to its own lanes and tests.  Every
+    # hunk is a deliberate fork deletion of upstream-only machinery, so the
+    # fork's side wins while non-conflicting upstream lines still union in:
+    # ci.yaml's Blacksmith checkout comment and required-lane gating,
+    # repo-guards.yml's catalog-core-imports/SDK steps (the fork has neither
+    # scripts/check_plugin_sdk_usage.py nor catalog plugin pins),
+    # test_install_sh_output.py's PTY helper (upstream's rewrite depends on
+    # --progress/tput stubs in upstream's install.sh),
+    # test_baked_bytecode.py's _compileall_command checks (fork's bytecode.py
+    # has no such helper), and test_x64_gpu_staging.py's ripgrep/glibc checks
+    # (fork's stage_x64_gpu.py has no get_package/ripgrep floor).
+    ".github/workflows/ci.yaml",
+    ".github/workflows/repo-guards.yml",
+    "tests/scripts/install/test_install_sh_output.py",
+    "tests/scripts/test_baked_bytecode.py",
+    "tests/scripts/test_x64_gpu_staging.py",
 )
 
 # Upstream reshaped the whole release plane around per-dispatch claim tags while

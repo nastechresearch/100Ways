@@ -12305,7 +12305,16 @@ def test_the_fork_pin_plane_files_resolve_fork_side(tmp_path):
     )
 
 
+# The PR #231 run 51803803130 collision set: the fork trimmed these five
+# release-plane files to its own lanes/tests (deleting upstream-only blocks,
+# steps and glibc/compileall checks), while upstream edited or deleted the very
+# same regions.  The fork's side is the documented answer for each hunk.
 _CURRENT_FORK_PREFERRED_FILES = (
+    ".github/workflows/ci.yaml",
+    ".github/workflows/repo-guards.yml",
+    "tests/scripts/install/test_install_sh_output.py",
+    "tests/scripts/test_baked_bytecode.py",
+    "tests/scripts/test_x64_gpu_staging.py",
     ".github/workflows/install-e2e.yml",
     ".github/workflows/skills-index-freshness.yml",
     "scripts/releases/pick_tags.py",
@@ -12362,6 +12371,32 @@ def test_a_currently_colliding_release_file_resolves_fork_side(tmp_path, monkeyp
     assert "def _reap(channel: str) -> None:" in text
     assert "def _record(channel: str) -> None:" not in text
     assert "AUDIT_DAYS = 30" in text
+
+
+@pytest.mark.parametrize("rel", (
+    ".github/workflows/ci.yaml",
+    ".github/workflows/repo-guards.yml",
+    "tests/scripts/install/test_install_sh_output.py",
+    "tests/scripts/test_baked_bytecode.py",
+    "tests/scripts/test_x64_gpu_staging.py",
+))
+def test_upstream_edit_of_a_fork_deleted_block_resolves_to_the_fork(rel):
+    """RED without the path on the fork-preferred table (exact CI collision),
+    GREEN with it: the fork's deletion wins its hunk, upstream's separate
+    non-conflicting addition still unions in.
+    """
+    base = "upstream anchor\nline A\nupstream-only block\nline B\nkeep me\n"
+    tip = "upstream anchor\nupstream addition\nline A\nupstream-only block (edited)\nline B\nkeep me\n"
+    fork = "upstream anchor\nline A\nline B\nkeep me\nfork addition\n"
+    rules = updates.BrandingRules()
+    merged, conflict = updates._merge_fork_edits(base, tip, fork)
+    assert conflict
+    resolved, still_conflicted = updates._merge_fork_edits_resolved(
+        base, tip, fork, rel, "", rules)
+    assert not still_conflicted
+    assert "upstream-only block" not in resolved
+    assert "upstream addition" in resolved
+    assert "fork addition" in resolved
 
 
 def test_an_off_table_body_collision_still_fails_the_sync(tmp_path):
