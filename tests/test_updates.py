@@ -8380,7 +8380,33 @@ _APPROVAL_GATE_FIXED = (
     "    return approved\n"
     "\n"
     "def _sync_permanent_from_disk(approved: set, key: str) -> None:\n"
-    "    return None\n"
+    "    baseline = _permanent_baseline_by_home.get(key, set())\n"
+    "    approved.difference_update(baseline - on_disk)\n"
+    "    approved.update(on_disk - baseline)\n"
+    "    _permanent_baseline_by_home[key] = on_disk\n"
+)
+
+# Upstream's approval/gate.py after the package split grew an optional ``on_disk``
+# argument on the helper (managed-worker live config read); the withdrawn-allowlist
+# protection is still the same call site + baseline diff.
+_APPROVAL_GATE_EXTENDED_FIXED = (
+    "def _permanent_set() -> set:\n"
+    "    approved, key = _governing_set()\n"
+    "    _sync_permanent_from_disk(approved, key)\n"
+    "    return approved\n"
+    "\n"
+    "def _sync_permanent_from_disk("
+    "approved: set, key: str, on_disk: Optional[set] = None) -> None:\n"
+    "    if on_disk is None:\n"
+    "        on_disk = _read_permanent_allowlist_logged(key)\n"
+    "    if on_disk is None:\n"
+    "        return\n"
+    "    baseline = _permanent_baseline_by_home.get(key, set())\n"
+    "    if on_disk == baseline:\n"
+    "        return\n"
+    "    approved.difference_update(baseline - on_disk)\n"
+    "    approved.update(on_disk - baseline)\n"
+    "    _permanent_baseline_by_home[key] = on_disk\n"
 )
 
 _APPROVAL_GATE_UNFIXED = (
@@ -8404,6 +8430,46 @@ def test_reconcile_gateway_allowlist_live_reload_accepts_upstream_package_move(t
 
     # Idempotent on a second pass.
     assert _reconcile_gateway_allowlist_live_reload(str(root)) is False
+
+
+def test_reconcile_gateway_allowlist_live_reload_accepts_upstream_extended_helper(tmp_path):
+    """Upstream extended ``_sync_permanent_from_disk`` with an ``on_disk`` arg.
+
+    The helper name, call site and revocation diff are still the upstream fix;
+    pinning the exact signature would fail the sync on upstream's own post-fix
+    text and ship the unported fork behind it.
+    """
+    root, shim = _port_write(tmp_path, "tools/approval.py", _APPROVAL_SHIM)
+    gate = root / "approval/gate.py"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text(_APPROVAL_GATE_EXTENDED_FIXED, encoding="utf-8")
+
+    assert _reconcile_gateway_allowlist_live_reload(str(root)) is False
+    assert shim.read_text(encoding="utf-8") == _APPROVAL_SHIM
+    assert gate.read_text(encoding="utf-8") == _APPROVAL_GATE_EXTENDED_FIXED
+
+
+def test_reconcile_gateway_allowlist_live_reload_flags_extended_helper_without_revocation(
+    tmp_path,
+):
+    """A helper that exists and is called but never removes revoked entries is still the hole."""
+    root, _ = _port_write(tmp_path, "tools/approval.py", _APPROVAL_SHIM)
+    gate = root / "approval/gate.py"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text(
+        "def _permanent_set() -> set:\n"
+        "    approved, key = _governing_set()\n"
+        "    _sync_permanent_from_disk(approved, key)\n"
+        "    return approved\n"
+        "\n"
+        "def _sync_permanent_from_disk("
+        "approved: set, key: str, on_disk: Optional[set] = None) -> None:\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(GatewayAllowlistReloadError):
+        _reconcile_gateway_allowlist_live_reload(str(root))
 
 
 def test_reconcile_gateway_allowlist_live_reload_flags_unfixed_package_move(tmp_path):
@@ -10757,6 +10823,7 @@ def test_owned_release_plane_takes_fork_when_upstream_still_ships_retired_symbol
     )
     fork = (
         "def main():\n    return None\n\n"
+        "def module_registers_tools():\n    return None\n\n"
         "def unreached_registrations():\n    return None\n"
     )
     for text in (upstream, fork):
@@ -15745,3 +15812,62 @@ def test_pnpm_lock_sync_judges_entries_by_the_override_effective_specifier(tmp_p
     entry = doc["importers"]["apps/desktop"]["dependencies"]["dompurify"]
     assert entry == {"specifier": "3.4.17", "version": "3.4.17"}
     assert "dompurify@3.4.17" in doc["packages"]
+
+
+def test_owned_plane_fork_superset_of_upstream_helper_wins(tmp_path):
+    """The fork now carries upstream's helper plus its own local function.
+
+    A stale ``fork_absent`` anchor for the helper must not fail the sync when
+    the fork already synced that helper: the fork side is still the winner
+    because it carries the extra local fix.
+    """
+    rules = BrandingRules()
+    rel = "scripts/check_tool_discovery.py"
+    ours = (
+        "def main():\n    return None\n\n"
+        "def module_registers_tools():\n    return None\n"
+    )
+    theirs = ours + "\n\ndef unreached_registrations():\n    return []\n"
+    assert _resolve_owned_plane_whole_file(ours, theirs, rel, str(tmp_path), rules) == theirs
+
+
+def test_owned_plane_payload_upstream_signed_artifact_fix_wins(tmp_path):
+    """The fork synced the snapshot anchors but still lacks upstream's mirror fix."""
+    rules = BrandingRules()
+    rel = "scripts/bundles/payload.py"
+    ours = (
+        "INERT_SNAPSHOT_DIRS = ()\n"
+        'SNAPSHOT_RUNTIME_TREES = ("scripts/whatsapp-bridge",)\n'
+        '["git", "-c", "core.autocrlf=false"]\n'
+        "def snapshot():\n"
+        "    from pm.artifact_mirror import resolve_artifacts\n"
+        "    return resolve_artifacts()\n"
+    )
+    theirs = (
+        "INERT_SNAPSHOT_DIRS = ()\n"
+        'SNAPSHOT_RUNTIME_TREES = ("scripts/whatsapp-bridge",)\n'
+        '["git", "-c", "core.autocrlf=false"]\n'
+        "def snapshot():\n"
+        "    return lock.artifacts()\n"
+    )
+    assert _resolve_owned_plane_whole_file(ours, theirs, rel, str(tmp_path), rules) == ours
+
+
+def test_owned_plane_bundle_smoke_upstream_single_job_test_wins(tmp_path):
+    """The fork synced the handoff helper but still carries the old smoke shape."""
+    rules = BrandingRules()
+    rel = "tests/ci/test_desktop_bundle_smoke.py"
+    ours = (
+        "from tests.ci.desktop_release_roles import workflow_jobs\n"
+        "def handoff_env():\n    return {}\n\n"
+        "def transport_env():\n    return {}\n\n"
+        "def test_smoke():\n"
+        "    assert 'validate-target'\n"
+    )
+    theirs = (
+        "def handoff_env():\n    return {}\n\n"
+        "def transport_env():\n    return {}\n\n"
+        "def test_smoke():\n"
+        "    assert 'validate'\n"
+    )
+    assert _resolve_owned_plane_whole_file(ours, theirs, rel, str(tmp_path), rules) == ours

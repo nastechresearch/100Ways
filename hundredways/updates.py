@@ -11777,8 +11777,25 @@ def _reconcile_channel_reader_user_agent(dst: str) -> bool:
 # own post-fix text and becomes a no-op, so the fix survives the sync that
 # eventually carries it.
 
-_ALLOWLIST_RELOAD_HELPER = "def _sync_permanent_from_disk(approved: set, key: str) -> None:"
-_ALLOWLIST_RELOAD_CALLSITE = "    _sync_permanent_from_disk(approved, key)"
+_ALLOWLIST_RELOAD_HELPER_NAME = "_sync_permanent_from_disk"
+# Upstream extended the helper's signature after the package split (an optional
+# ``on_disk`` argument for the managed-worker live config read).  Pinning an exact
+# signature would reject upstream's own post-fix text, so identify the fix by the
+# helper name, its call site and the baseline diff that removes revoked entries.
+_ALLOWLIST_RELOAD_HELPER_DEF = re.compile(r"^def _sync_permanent_from_disk\(", re.M)
+_ALLOWLIST_RELOAD_CALLSITE = re.compile(
+    r"^[ \t]+_sync_permanent_from_disk\(approved, key(?:,|\))", re.M
+)
+_ALLOWLIST_RELOAD_REVOCATION = "approved.difference_update("
+
+
+def _allowlist_reload_fix_present(text: str) -> bool:
+    """Whether *text* carries upstream's withdrawn-allowlist protection."""
+    return bool(
+        _ALLOWLIST_RELOAD_HELPER_DEF.search(text)
+        and _ALLOWLIST_RELOAD_CALLSITE.search(text)
+        and _ALLOWLIST_RELOAD_REVOCATION in text
+    )
 
 _ALLOWLIST_RELOAD_NEEDLE = '''    from nastech_constants import get_nastech_home_override, nastech_home_key
     if get_nastech_home_override() is None:
@@ -11883,28 +11900,28 @@ def _reconcile_gateway_allowlist_live_reload(dst: str) -> bool:
                 f"{rel} forwards to {_APPROVAL_GATE_REL} but that module is absent, "
                 "so the live-reload port has nowhere to land. Re-check upstream's move."
             )
-        if _ALLOWLIST_RELOAD_HELPER in gate_text and _ALLOWLIST_RELOAD_CALLSITE in gate_text:
+        if _allowlist_reload_fix_present(gate_text):
             # Upstream carried the fix into the package: the fixed point holds.
             return False
         raise GatewayAllowlistReloadError(
             f"{rel} forwards to {_APPROVAL_GATE_REL}, but that module does not carry "
-            f"{_ALLOWLIST_RELOAD_HELPER} with its call site, so the shared gateway "
-            "would still auto-approve a withdrawn allowlist entry. Re-derive the port "
-            "against upstream's new approval module."
+            f"{_ALLOWLIST_RELOAD_HELPER_NAME} with its call site and revoked-entry "
+            "removal, so the shared gateway would still auto-approve a withdrawn "
+            "allowlist entry. Re-derive the port against upstream's new approval module."
         )
-    if _ALLOWLIST_RELOAD_HELPER in text:
-        if _ALLOWLIST_RELOAD_CALLSITE in text:
+    if _ALLOWLIST_RELOAD_HELPER_DEF.search(text):
+        if _allowlist_reload_fix_present(text):
             # Upstream landed the fix, or an earlier pass applied this port.
             return False
         raise GatewayAllowlistReloadError(
-            f"{rel} defines {_ALLOWLIST_RELOAD_HELPER} but never calls it, so the "
-            "shared gateway would still auto-approve a withdrawn allowlist entry. "
-            "Re-check _permanent_set against upstream."
+            f"{rel} defines {_ALLOWLIST_RELOAD_HELPER_NAME} but does not call it with "
+            "revoked-entry removal, so the shared gateway would still auto-approve a "
+            "withdrawn allowlist entry. Re-check _permanent_set against upstream."
         )
     if _ALLOWLIST_RELOAD_NEEDLE not in text:
         raise GatewayAllowlistReloadError(
             f"{rel} matches neither the pre-fix _permanent_set body nor "
-            f"{_ALLOWLIST_RELOAD_HELPER}, so the live-reload port no longer applies. "
+            f"{_ALLOWLIST_RELOAD_HELPER_NAME}, so the live-reload port no longer applies. "
             "Update _ALLOWLIST_RELOAD_NEEDLE/_ALLOWLIST_RELOAD_REPLACEMENT to "
             "upstream's new shape, then re-run."
         )
@@ -13314,12 +13331,14 @@ _FORK_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("def test_copy_object_", "def test_time_budget_"),
     ),
     # The fork rewrote the discovery check around its registry scan helpers
-    # (and its test imports ``unreached_registrations`` from it); upstream's
-    # AST copy lacks the symbol, so the fork side owns the file whole.
+    # (and its test imports ``unreached_registrations`` from it).  The fork has
+    # since synced upstream's ``module_registers_tools`` too, so the guard now
+    # requires it on both sides rather than demanding it be absent from the fork;
+    # the fork's extra function is what makes its whole file authoritative.
     "scripts/check_tool_discovery.py": (
         ("def module_registers_tools(",),
-        ("def unreached_registrations(",),
-        ("def module_registers_tools(",),
+        ("def unreached_registrations(", "def module_registers_tools("),
+        (),
     ),
 }
 
@@ -13335,10 +13354,14 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
         ("JOB_GROUPS", "GROUP_JOBS"),
         ("DIAGNOSTIC_JOBS", "def gating_jobs("),
     ),
+    # The fork has since synced the sealed-snapshot anchors; the remaining
+    # divergence is upstream's signed-Windows-artifact ``resolve_artifacts``
+    # fix, so that (not the already-shared snapshot anchors) is the absence guard.
     "scripts/bundles/payload.py": (
-        ("INERT_SNAPSHOT_DIRS", "SNAPSHOT_RUNTIME_TREES", "core.autocrlf=false"),
+        ("INERT_SNAPSHOT_DIRS", "SNAPSHOT_RUNTIME_TREES", "core.autocrlf=false",
+         "resolve_artifacts"),
         ("def snapshot(",),
-        ("SNAPSHOT_RUNTIME_TREES", "core.autocrlf=false"),
+        ("resolve_artifacts",),
     ),
     # The fork's native.py is a branded snapshot from before upstream
     # expanded _FIRST_USE_TOOLS to the llamacpp engines and added the
@@ -13443,9 +13466,9 @@ _UPSTREAM_AUTHORITATIVE_WHOLE_FILES: dict[str, _WholeFileAnchors] = {
     # replay against the fork's older test would silently restore the
     # R2-fixture version the converted workflows no longer satisfy.
     "tests/ci/test_desktop_bundle_smoke.py": (
-        ("def handoff_env(",),
+        ("def handoff_env(", "workflow_jobs", "validate-target"),
         ("def transport_env(",),
-        ("def handoff_env(",),
+        ("workflow_jobs", "validate-target"),
     ),
     # Upstream collapsed the smoke workflow to a single `smoke` job; the
     # fork's copy carries the old validate/macos/windows/linux fan-out with
