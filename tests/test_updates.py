@@ -103,6 +103,7 @@ from hundredways.updates import (
     _BROWSE_DDL_UNGUARDED,
     _BROWSE_RECONCILE_REL,
     _DEV_GUIDE_DIR,
+    _DEV_GUIDE_DIR_CURRENT,
     _agents_chain,
     _reconcile_agents_md_chain_cap,
     _reconcile_assets_worker_config,
@@ -291,6 +292,8 @@ from hundredways.updates import (
     _LIVE_HOLDER_JOIN_REL,
     _UPSTREAM_LIVE_HOLDER_FIX_MARKERS,
     _upstream_live_holder_fix_supersedes,
+    _UPSTREAM_R6_HOLDER_FIX_MARKERS,
+    _upstream_r6_holder_fix_supersedes,
     _R6_CHECKOUT_HOLDER_CLOCK,
     _R6_CHECKOUT_HOLDER_EVENT,
     _R6_CHECKOUT_HOLDER_REL,
@@ -318,6 +321,9 @@ from hundredways.updates import (
     _BUNDLED_UNSIGNED_LEGS_OLD_3,
     _BUNDLED_UNSIGNED_LEGS_OLD_3_MOVED,
     _BUNDLED_UNSIGNED_LEGS_NEW_3_MOVED,
+    _BUNDLED_UNSIGNED_LEGS_OLD_4,
+    _BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2,
+    _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2,
     _reconcile_desktop_release_leg_guards,
     _reconcile_termux_apt_flat_feed,
     _reconcile_github_pages_release_plane,
@@ -329,6 +335,9 @@ from hundredways.updates import (
     _HANDOFF_SMOKE_WORKFLOW_REL,
     _HANDOFF_STAGING_TEST_REL,
     _HANDOFF_SURFACES,
+    _HANDOFF_MODULE_OLD_4,
+    _HANDOFF_MODULE_OLD_4_MOVED,
+    _HANDOFF_MOVED_EDITS,
     _reconcile_github_release_handoff_plane,
     _HANDOFF_ADMISSION_STALE_BLOCK,
     _HANDOFF_BUNDLED_WORKFLOW_NEW_8,
@@ -1131,6 +1140,36 @@ def test_windows_holder_clock_waits_accept_upstream_live_holder_fix(tmp_path):
     assert live.read_text(encoding="utf-8") == upstream_live
 
 
+def _upstream_r6_holder_text() -> str:
+    """Upstream's replacement checkout holder, reduced to the markers the rule checks."""
+    return (
+        "import json, subprocess, time\n"
+        "from contextlib import ExitStack\n"
+        "from tests.waiting import wait_until\n\n"
+        + "\n".join(_UPSTREAM_R6_HOLDER_FIX_MARKERS)
+        + "\n"
+    )
+
+
+def test_windows_holder_clock_waits_accept_upstream_r6_holder_fix(tmp_path):
+    """Upstream's event-waited checkout holder must not be replaced by the older fork edit.
+
+    100Ways PR #231 pipeline run 49222391973 (job 151429177864) failed closed
+    because upstream rewrote this fixture.  The new shape is strictly stronger
+    than the fork's: it takes the real lock, waits on the hand-off's own line and
+    a distinct second, and records the release time from the same fixture.  RED
+    before the supersedes detector, GREEN after; the rule remains in force for
+    the clock-shaped fixture.
+    """
+    candidate, r6, live = _windows_holder_clock_tree(tmp_path)
+    upstream_r6 = _upstream_r6_holder_text()
+    r6.write_text(upstream_r6, encoding="utf-8")
+
+    assert _upstream_r6_holder_fix_supersedes(upstream_r6)
+    assert _reconcile_windows_holder_clock_waits(str(candidate)) == [_LIVE_HOLDER_JOIN_REL]
+    assert r6.read_text(encoding="utf-8") == upstream_r6
+
+
 def test_windows_holder_clock_waits_stop_when_the_fixture_moves(tmp_path):
     candidate, r6, live = _windows_holder_clock_tree(tmp_path)
     r6.write_text(
@@ -1385,6 +1424,53 @@ def test_desktop_release_leg_guards_apply_the_ruamel_wrapped_macos_recorder(tmp_
     assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
 
 
+def test_desktop_release_leg_guards_apply_the_commit_only_stage_shape(tmp_path):
+    """Upstream moved the tag-mode macOS stage to a commit-only / always-stage shape.
+
+    100Ways PR #231 pipeline run 50325996633 (job 155245390561) failed closed
+    because the recorder guard's anchor had moved.  The fork's contract --
+    every leg describes the bytes it actually built, signed or not -- is kept
+    by restoring the ``--unsigned``-aware recorder ahead of the commit arm.  RED
+    with the new variant disabled (exact CI error), GREEN with it present.
+    """
+    candidate = tmp_path / "candidate"
+    path = candidate.joinpath(*_BUNDLED_WORKFLOW_REL.split("/"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = "\n".join(old for old, _ in _BUNDLED_WORKFLOW_EDITS)
+    text = text.replace(_BUNDLED_UNSIGNED_LEGS_OLD_4,
+                        _BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2, 1)
+    path.write_text(text, encoding="utf-8")
+
+    # RED: without the newly derived variant the rule sees only retired anchors.
+    saved = _BUNDLED_MOVED_LEG_EDITS[_BUNDLED_UNSIGNED_LEGS_OLD_4]
+    try:
+        _BUNDLED_MOVED_LEG_EDITS[_BUNDLED_UNSIGNED_LEGS_OLD_4] = tuple(
+            pair for pair in saved if pair[0] != _BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2
+        )
+        with pytest.raises(DesktopReleaseLegAnchorError, match="not all"):
+            _reconcile_desktop_release_leg_guards(str(candidate))
+    finally:
+        _BUNDLED_MOVED_LEG_EDITS[_BUNDLED_UNSIGNED_LEGS_OLD_4] = saved
+
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == [_BUNDLED_WORKFLOW_REL]
+    updated = path.read_text(encoding="utf-8")
+    assert _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2 in updated
+    for _label, marker in _BUNDLED_LEG_MARKERS:
+        assert marker in updated
+    # The fork's replacement is inserted, not substituted: every upstream line,
+    # including the metadata include and the commit-only arm, stays intact.
+    def stage_block(source):
+        start = source.index("        # The feed input stays in the tag archive")
+        end = source.index('          if [ -n "$NASTECH_BUILD_COMMIT" ]', start)
+        return source[start:end]
+
+    expected = stage_block(text.replace(_BUNDLED_UNSIGNED_LEGS_OLD_4_MOVED_2,
+                                        _BUNDLED_UNSIGNED_LEGS_NEW_4_MOVED_2, 1))
+    assert stage_block(updated) == expected
+    assert '"${signing_args[@]}"' in stage_block(updated)
+    assert _reconcile_desktop_release_leg_guards(str(candidate)) == []
+
+
 def test_desktop_release_leg_guards_apply_the_builtshared_bundled_build(tmp_path):
     """Upstream's bundled build sets ``$builtShared`` inside the signing guard.
 
@@ -1522,6 +1608,36 @@ def test_every_handoff_anchor_names_bytes_upstream_still_ships(tmp_path):
             head = old.strip().splitlines()[0][:60]
             assert text.count(old) == 1, f"{rel}: anchor absent or ambiguous: {head}"
             assert new not in text, f"{rel}: the fork's shape is already upstream's: {head}"
+
+
+def test_handoff_plane_accepts_the_inlined_put_anchor(tmp_path):
+    """Upstream inlined ``file=`` onto the ``r2.put`` line in ``_put_row``.
+
+    100Ways PR #231 run 50333650563 (job 155272863357) failed closed because
+    the short anchor no longer appeared.  The fork still routes that put
+    through the store resolver: the new line needs its own anchor, and the
+    earlier layout stays valid.  RED with the variant removed (exact CI
+    error), GREEN with it present.
+    """
+    candidate = _handoff_plane_tree(tmp_path)
+    path = candidate.joinpath(*_HANDOFF_MODULE_REL.split("/"))
+    text = path.read_text(encoding="utf-8")
+    assert text.count(_HANDOFF_MODULE_OLD_4) == 1
+    path.write_text(text.replace(_HANDOFF_MODULE_OLD_4,
+                                 _HANDOFF_MODULE_OLD_4_MOVED, 1), encoding="utf-8")
+
+    saved = _HANDOFF_MOVED_EDITS[_HANDOFF_MODULE_OLD_4]
+    try:
+        _HANDOFF_MOVED_EDITS[_HANDOFF_MODULE_OLD_4] = ()
+        with pytest.raises(GitHubReleaseHandoffAnchorError, match="not all"):
+            _reconcile_github_release_handoff_plane(str(candidate))
+    finally:
+        _HANDOFF_MOVED_EDITS[_HANDOFF_MODULE_OLD_4] = saved
+
+    assert _reconcile_github_release_handoff_plane(str(candidate)) == _HANDOFF_SURFACE_RELS
+    updated = path.read_text(encoding="utf-8")
+    assert 'store().put(tag=receipt.get("tag", ""), key=prefix + row["path"], file=str(selected[row["path"]]),' in updated
+    assert _reconcile_github_release_handoff_plane(str(candidate)) == []
 
 
 def test_the_handoff_plane_lands_on_upstreams_real_files(tmp_path):
@@ -8264,7 +8380,33 @@ _APPROVAL_GATE_FIXED = (
     "    return approved\n"
     "\n"
     "def _sync_permanent_from_disk(approved: set, key: str) -> None:\n"
-    "    return None\n"
+    "    baseline = _permanent_baseline_by_home.get(key, set())\n"
+    "    approved.difference_update(baseline - on_disk)\n"
+    "    approved.update(on_disk - baseline)\n"
+    "    _permanent_baseline_by_home[key] = on_disk\n"
+)
+
+# Upstream's approval/gate.py after the package split grew an optional ``on_disk``
+# argument on the helper (managed-worker live config read); the withdrawn-allowlist
+# protection is still the same call site + baseline diff.
+_APPROVAL_GATE_EXTENDED_FIXED = (
+    "def _permanent_set() -> set:\n"
+    "    approved, key = _governing_set()\n"
+    "    _sync_permanent_from_disk(approved, key)\n"
+    "    return approved\n"
+    "\n"
+    "def _sync_permanent_from_disk("
+    "approved: set, key: str, on_disk: Optional[set] = None) -> None:\n"
+    "    if on_disk is None:\n"
+    "        on_disk = _read_permanent_allowlist_logged(key)\n"
+    "    if on_disk is None:\n"
+    "        return\n"
+    "    baseline = _permanent_baseline_by_home.get(key, set())\n"
+    "    if on_disk == baseline:\n"
+    "        return\n"
+    "    approved.difference_update(baseline - on_disk)\n"
+    "    approved.update(on_disk - baseline)\n"
+    "    _permanent_baseline_by_home[key] = on_disk\n"
 )
 
 _APPROVAL_GATE_UNFIXED = (
@@ -8288,6 +8430,46 @@ def test_reconcile_gateway_allowlist_live_reload_accepts_upstream_package_move(t
 
     # Idempotent on a second pass.
     assert _reconcile_gateway_allowlist_live_reload(str(root)) is False
+
+
+def test_reconcile_gateway_allowlist_live_reload_accepts_upstream_extended_helper(tmp_path):
+    """Upstream extended ``_sync_permanent_from_disk`` with an ``on_disk`` arg.
+
+    The helper name, call site and revocation diff are still the upstream fix;
+    pinning the exact signature would fail the sync on upstream's own post-fix
+    text and ship the unported fork behind it.
+    """
+    root, shim = _port_write(tmp_path, "tools/approval.py", _APPROVAL_SHIM)
+    gate = root / "approval/gate.py"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text(_APPROVAL_GATE_EXTENDED_FIXED, encoding="utf-8")
+
+    assert _reconcile_gateway_allowlist_live_reload(str(root)) is False
+    assert shim.read_text(encoding="utf-8") == _APPROVAL_SHIM
+    assert gate.read_text(encoding="utf-8") == _APPROVAL_GATE_EXTENDED_FIXED
+
+
+def test_reconcile_gateway_allowlist_live_reload_flags_extended_helper_without_revocation(
+    tmp_path,
+):
+    """A helper that exists and is called but never removes revoked entries is still the hole."""
+    root, _ = _port_write(tmp_path, "tools/approval.py", _APPROVAL_SHIM)
+    gate = root / "approval/gate.py"
+    gate.parent.mkdir(parents=True, exist_ok=True)
+    gate.write_text(
+        "def _permanent_set() -> set:\n"
+        "    approved, key = _governing_set()\n"
+        "    _sync_permanent_from_disk(approved, key)\n"
+        "    return approved\n"
+        "\n"
+        "def _sync_permanent_from_disk("
+        "approved: set, key: str, on_disk: Optional[set] = None) -> None:\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(GatewayAllowlistReloadError):
+        _reconcile_gateway_allowlist_live_reload(str(root))
 
 
 def test_reconcile_gateway_allowlist_live_reload_flags_unfixed_package_move(tmp_path):
@@ -9136,12 +9318,16 @@ def test_the_edits_under_test_are_the_ones_the_rule_runs():
     assert [(rel, edits) for rel, _, edits in updates._FORK_LANE_RELEASE] == list(_FORK_LANE_EDITS)
 
 
+def _anchor(before):
+    return before[0] if isinstance(before, (tuple, list)) else before
+
+
 def _lane_release_tree(tmp_path, rel, edits):
     """A candidate holding one release file at the exact pre-image of its rewrites."""
     root = tmp_path / "candidate"
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(before for before, _ in edits), encoding="utf-8")
+    path.write_text("".join(_anchor(before) for before, _ in edits), encoding="utf-8")
     return root, path
 
 
@@ -9179,48 +9365,273 @@ def test_fork_lane_release_pairs_apply_once_and_reach_a_fixed_point(tmp_path, re
     assert path.read_text(encoding="utf-8") == text
 
 
+def test_fork_lane_release_rewrites_current_upstream_tag_admission_test(tmp_path):
+    """Rewrite #1 must match upstream's current tag-admission test verbatim.
+
+    Pipeline run 51220573720 failed closed: upstream replaced
+    ``test_retired_direct_tag_publishing_jobs_are_removed`` with a shallow
+    claim-tag checkout assertion that depends on upstream's explicit
+    "Fetch admitted release tag ref" step.  This fork keeps its own checkout
+    layout and still renders its builds page from builds-table, so the fork
+    test must replace the upstream assertion without weakening either check.
+    """
+    rel = _TAG_ADMISSION_TESTS
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "def test_shallow_release_build_checkouts_explicitly_fetch_admitted_claim_tag(tmp_path):\n"
+        "    \"\"\"Depth-1 SHA checkouts must explicitly shallow-fetch refs/tags/<claim> without moving\n"
+        "    HEAD so stable preparation finds the exact claim tag object and tagger metadata.\"\"\"\n"
+        "    jobs = _workflow()[\"jobs\"]\n"
+        "    stable_inputs = {\n"
+        "        **DOWNLOADABLE_DISPATCHES[\"candidate\"],\n"
+        "        \"claim-tag\": \"rc.1-v0.1.2\",\n"
+        "        \"claim-object\": \"d\" * 40,\n"
+        "    }\n"
+        "    canary_inputs = {\n"
+        "        **DOWNLOADABLE_DISPATCHES[\"candidate\"],\n"
+        "        \"tag\": \"canary.20261210T022429Z-v0.1.2\",\n"
+        "        \"claim-tag\": \"\",\n"
+        "        \"claim-object\": \"\",\n"
+        "    }\n"
+        "    dry_inputs = {**DRY_DISPATCH, \"claim-tag\": \"\", \"claim-object\": \"\"}\n"
+        "    commit_inputs = {**DOWNLOADABLE_DISPATCHES[\"commit\"], \"claim-tag\": \"\", \"claim-object\": \"\"}\n"
+        "    channel_inputs = {**DOWNLOADABLE_DISPATCHES[\"channel\"], \"claim-tag\": \"\", \"claim-object\": \"\"}\n"
+        "    step_bodies: set[str] = set()\n"
+        "    for job_name in native_builds(jobs).values():\n"
+        "        job = jobs[job_name]\n"
+        "        steps = job[\"steps\"]\n"
+        "        checkout = next(\n"
+        "            step for step in steps\n"
+        "            if \"checkout\" in step.get(\"uses\", \"\") and \"path\" not in (step.get(\"with\") or {})\n"
+        "        )\n"
+        "        assert checkout[\"with\"].get(\"fetch-depth\") == 1, job_name\n"
+        "        assert checkout[\"with\"].get(\"fetch-tags\") is False, job_name\n"
+        "        fetch_step = next(\n"
+        "            (step for step in steps if step.get(\"name\") == \"Fetch admitted release tag ref\"),\n"
+        "            None,\n"
+        "        )\n"
+        "        assert fetch_step is not None, f\"{job_name} missing explicit claim tag fetch step\"\n"
+        "        step_bodies.add(fetch_step[\"run\"])\n"
+        "        needs = admitted(needs_of(job))\n"
+        "        assert gate(fetch_step[\"if\"], stable_inputs, needs, job_if=False), job_name\n"
+        "        assert gate(fetch_step[\"if\"], dry_inputs, needs, job_if=False), job_name\n"
+        "        assert not gate(fetch_step[\"if\"], canary_inputs, needs, job_if=False), job_name\n"
+        "        assert not gate(fetch_step[\"if\"], commit_inputs, needs, job_if=False), job_name\n"
+        "        assert not gate(fetch_step[\"if\"], channel_inputs,\n"
+        "                        admitted(needs_of(job), channel=True), job_if=False), job_name\n"
+        "\n"
+        "    # Real git behavior: execute the workflow's actual fetch step body against a depth-1\n"
+        "    # SHA-only checkout, verifying it restores rc.1-v0.1.2 for the admitted object without\n"
+        "    # moving HEAD and fails when the claim object mismatches.\n"
+        "    origin, work = _seed_repo(tmp_path)\n"
+        "    _git(\"config\", \"uploadpack.allowFilter\", \"true\", cwd=origin)\n"
+        "    admitted_sha = _git(\"rev-parse\", \"HEAD\", cwd=work)\n"
+        "    _git(\"tag\", \"-a\", \"rc.1-v0.1.2\", \"-m\", \"stable claim\", cwd=work)\n"
+        "    claim_obj = _git(\"rev-parse\", \"refs/tags/rc.1-v0.1.2\", cwd=work)\n"
+        "    _git(\"push\", \"origin\", \"refs/tags/rc.1-v0.1.2\", cwd=work)\n"
+        "\n"
+        "    for index, script in enumerate(sorted(step_bodies)):\n"
+        "        shallow = tmp_path / f\"shallow-{index}\"\n"
+        "        shallow.mkdir()\n"
+        "        _git(\"init\", cwd=shallow)\n"
+        "        _git(\"remote\", \"add\", \"origin\", str(origin), cwd=shallow)\n"
+        "        _git(\"fetch\", \"--no-tags\", \"--depth=1\", \"--filter=blob:none\", \"origin\", admitted_sha, cwd=shallow)\n"
+        "        _git(\"checkout\", \"--detach\", \"FETCH_HEAD\", cwd=shallow)\n"
+        "        before = subprocess.run(\n"
+        "            [_GIT, \"rev-parse\", \"refs/tags/rc.1-v0.1.2\"],\n"
+        "            cwd=shallow, capture_output=True, text=True, check=False, env=_child_env(),\n"
+        "        )\n"
+        "        assert before.returncode != 0\n"
+        "\n"
+        "        base_env = _child_env(\n"
+        "            RELEASE_CLAIM_TAG=\"rc.1-v0.1.2\",\n"
+        "            RELEASE_CLAIM_OBJECT=claim_obj,\n"
+        "            RELEASE_TAG=\"v0.1.2\",\n"
+        "            RELEASE_PHASE=\"candidate\",\n"
+        "            ADMITTED_SHA=admitted_sha,\n"
+        "            GITHUB_SERVER_URL=\"https://github.com\",\n"
+        "            GH_TOKEN=\"test-token\",\n"
+        "        )\n"
+        "        ok = subprocess.run(\n"
+        "            [_BASH, \"-euo\", \"pipefail\", \"-c\", script],\n"
+        "            cwd=shallow, capture_output=True, text=True, check=False, env=base_env,\n"
+        "        )\n"
+        "        assert ok.returncode == 0, ok.stderr\n"
+        "        assert _git(\"rev-parse\", \"refs/tags/rc.1-v0.1.2\", cwd=shallow) == claim_obj\n"
+        "        assert _git(\"rev-parse\", \"HEAD\", cwd=shallow) == admitted_sha\n"
+        "        assert \"tagger \" in _git(\"cat-file\", \"-p\", claim_obj, cwd=shallow)\n"
+        "\n"
+        "        bad = subprocess.run(\n"
+        "            [_BASH, \"-euo\", \"pipefail\", \"-c\", script],\n"
+        "            cwd=shallow, capture_output=True, text=True, check=False,\n"
+        "            env={**base_env, \"RELEASE_CLAIM_OBJECT\": \"f\" * 40},\n"
+        "        )\n"
+        "        assert bad.returncode != 0\n"
+        , encoding="utf-8",
+    )
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "def test_retired_direct_tag_publishing_jobs_are_removed():" in text
+    assert '"builds-pending"):' in text
+    assert "test_shallow_release_build_checkouts_explicitly_fetch_admitted_claim_tag" not in text
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
+
+
 def test_fork_lane_release_rewrites_current_upstream_lanes_test(tmp_path):
     """Rewrite #1 must match upstream's current default-lanes test verbatim.
 
-    Pipeline run 48563507608 failed closed: upstream added windows-store
-    canary assertions to ``test_the_default_builds_everything_but_termux...``,
-    so the exact pair no longer matched. Re-derived against upstream HEAD.
+    Upstream removed ``test_the_default_builds_everything_but_termux_and_diagnostic_linux``
+    and kept only ``test_diagnostic_linux_is_neither_a_bundle_nor_a_candidate``; the
+    fork's DEFAULT and canary contract now replace that reduced header.
     """
     rel = "tests/scripts/test_release_lanes.py"
     path = tmp_path / rel
     path.parent.mkdir(parents=True)
     path.write_text(
-        '"""The stable release lanes: what a lane set builds, tests, and records in its claim."""\n'
+        "\"\"\"The stable release lanes: what a lane set builds, tests, and records in its claim.\"\"\"\n"
         "import pytest\n"
         "\n"
         "from scripts.releases import lanes as lane_set\n"
         "\n"
         "\n"
-        "def test_the_default_builds_everything_but_termux_and_diagnostic_linux():\n"
-        '    assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux", "linux"}\n'
-        "    assert lane_set.select() == lane_set.DEFAULT\n"
-        '    assert "linux" in lane_set.CANARY\n'
-        '    assert "termux" not in lane_set.CANARY\n'
-        '    assert "windows-store" not in lane_set.CANARY\n'
-        '    assert "termux" in lane_set.select(policy="canary", with_=["termux"])\n'
-        '    assert "windows-store" in lane_set.select(policy="canary", with_=["windows-store"])\n'
-        '    assert not lane_set.has_bundles(["linux"])\n'
+        "def test_diagnostic_linux_is_neither_a_bundle_nor_a_candidate():\n"
+        "    assert not lane_set.has_bundles([\"linux\"])\n"
         "    assert lane_set.DIAGNOSTIC_CALLS.isdisjoint(lane_set.CANDIDATE_CALLS)\n"
         "\n"
         "\n"
-        '@pytest.mark.parametrize("kwargs,expected", [\n'
-        '    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES)),\n'
+        "@pytest.mark.parametrize(\"kwargs,expected\", [\n"
+        "    # The request that motivated lanes: only the Windows bundles and the image, no tests.\n"
+        "    ({\"only\": [\"windows\", \"docker\"]}, {\"windows\", \"docker\"}),\n"
+        "    ({\"with_\": [\"termux\", \"linux\"]}, set(lane_set.NAMES)),\n"
+        "    ({\"without\": [\"macos-arm64\", \"upgrade\"]}, set(lane_set.DEFAULT) - {\"macos-arm64\", \"upgrade\"}),\n"
+        "    ({\"only\": [\"windows\"], \"with_\": [\"smoke\"], \"without\": [\"windows\"]}, {\"smoke\"}),\n"
+        "    ({\"only\": []}, set()),\n"
         "])\n"
-        "def test_flags():\n"
-        '    assert lane_set.flags(lane_set.DEFAULT)["desktop-channel"] is True\n'
+        "def test_select_edits_the_default_or_replaces_it(kwargs, expected):\n"
+        "    assert lane_set.select(**kwargs) == expected\n"
+        "\n"
+        "\n"
+        "def test_select_refuses_unknown_and_contradictory_lanes():\n"
+        "    with pytest.raises(ValueError, match=\"unknown lane intel\"):\n"
+        "        lane_set.select(with_=[\"intel\"])\n"
+        "    # macOS Intel is not built, so it is not a lane a release can opt into.\n"
+        "    with pytest.raises(ValueError, match=\"unknown lane macos-intel\"):\n"
+        "        lane_set.select(with_=[\"macos-intel\"])\n"
+        "    with pytest.raises(ValueError, match=\"both name ci\"):\n"
+        "        lane_set.select(with_=[\"ci\"], without=[\"ci\"])\n"
+        "\n"
+        "\n"
+        "def test_options_flatten_repeats_and_commas():\n"
+        "    assert lane_set.parse_list([\"windows, docker\", \"ci\"]) == [\"windows\", \"docker\", \"ci\"]\n"
+        "    assert lane_set.parse_list(None) is None\n"
+        "\n"
+        "\n"
+        "def test_every_desktop_target_has_a_build_lane():\n"
+        "    from scripts.releases.desktop_targets import MANIFEST_TARGETS\n"
+        "    desktop = {target for target in lane_set.TARGET_LANE if not target.startswith(\"termux/\")}\n"
+        "    assert desktop == {f\"{platform}/{arch}\" for platform, arch in MANIFEST_TARGETS}\n"
+        "\n"
+        "\n"
+        "def test_every_job_names_real_lanes():\n"
+        "    for job, needs in lane_set.JOB_LANES.items():\n"
+        "        assert needs <= {*lane_set.NAMES, *lane_set.DERIVED}, job\n"
+        "    for target, lane in lane_set.TARGET_LANE.items():\n"
+        "        assert lane in lane_set.NAMES, target\n"
+        "    for handoff, lane in lane_set.HANDOFF_LANE.items():\n"
+        "        assert lane in {*lane_set.NAMES, *lane_set.DERIVED}, handoff\n"
+        "\n"
+        "\n"
+        "def test_a_job_runs_only_when_every_lane_it_needs_is_on():\n"
+        "    windows_only = lane_set.jobs_to_run([\"windows\", \"docker\"])\n"
+        "    assert {job for job, runs in windows_only.items() if runs} == {\n"
+        "        \"archive-inputs\", \"docker\", \"publish-docker\", \"candidates-win32-arm64\", \"candidates-win32-x64\",\n"
+        "        \"candidates-win32-bundle\", \"candidate-manifest\", \"publish-bundles\", \"publishable\"}\n"
+        "    # A test lane for something that is not built is inert.\n"
+        "    assert not lane_set.jobs_to_run([\"upgrade\", \"windows\"])[\"transitions-darwin-arm64\"]\n"
+        "    assert lane_set.jobs_to_run([\"upgrade\", \"macos-arm64\"])[\"transitions-darwin-arm64\"]\n"
+        "    # termux-checks needs both the check and the package.\n"
+        "    assert not lane_set.jobs_to_run([\"termux-checks\"])[\"termux-checks\"]\n"
+        "    assert lane_set.jobs_to_run([\"termux-checks\", \"termux\"])[\"termux-checks\"]\n"
+        "    assert not any(lane_set.jobs_to_run([]).values())\n"
+        "\n"
+        "\n"
+        "def test_each_windows_lane_alone_builds_its_own_package_with_the_shared_jobs():\n"
+        "    shared = {\"archive-inputs\", \"candidates-win32-arm64\", \"candidates-win32-x64\", \"candidates-win32-bundle\",\n"
+        "              \"candidate-manifest\", \"publish-bundles\", \"publishable\"}\n"
+        "    for lanes in ([\"windows\"], [\"windows-store\"]):\n"
+        "        assert {job for job, runs in lane_set.jobs_to_run(lanes).items() if runs} == shared\n"
+        "    # The signed pipeline's test arms need the signed lane, never the Store one.\n"
+        "    store_only = lane_set.jobs_to_run([\"windows-store\", \"smoke\", \"upgrade\"])\n"
+        "    assert not store_only[\"transitions-win32\"] and not store_only[\"windows-packaged\"]\n"
+        "    assert lane_set.jobs_to_run([\"windows\", \"upgrade\"])[\"transitions-win32\"]\n"
+        "    # A Store-only release has a manifest and smokes nothing: its bundle is not an install target.\n"
+        "    assert lane_set.has_bundles([\"windows-store\"])\n"
+        "    assert lane_set.targets([\"windows-store\"]) == frozenset()\n"
+        "    assert not lane_set.runs_smokes([\"windows-store\", \"smoke\"])\n"
+        "    assert not lane_set.advances_desktop([\"windows-store\", \"macos-arm64\"])\n"
+        "    assert lane_set.handoffs([\"windows-store\"], (\"win32-x64\", \"windows-universal\", \"termux\")) == \\\n"
+        "        (\"win32-x64\", \"windows-universal\")\n"
+        "\n"
+        "\n"
+        "def test_flags_round_trip_and_refuse_anything_loose():\n"
+        "    flags = lane_set.flags([\"windows\", \"docker\"])\n"
+        "    assert flags[\"bundles\"] is True and flags[\"macos-arm64\"] is False\n"
+        "    assert flags[\"desktop-channel\"] is False\n"
+        "    assert lane_set.flags(lane_set.DEFAULT)[\"desktop-channel\"] is True\n"
+        "    assert lane_set.from_flags(flags) == {\"windows\", \"docker\"}\n"
+        "    assert lane_set.flags([\"docker\"])[\"bundles\"] is False\n"
+        "    for bad in (None, {}, {**flags, \"extra\": True}, {**flags, \"ci\": \"true\"},\n"
+        "                {name: flags[name] for name in flags if name != \"ci\"}):\n"
+        "        with pytest.raises(ValueError, match=\"boolean for every lane\"):\n"
+        "            lane_set.from_flags(bad)\n"
+        "\n"
+        "\n"
+        "def test_a_claim_without_a_lanes_revision_keeps_the_store_bundle_it_was_cut_with():\n"
+        "    \"\"\"rc.2-v0.22.1 recorded [\"docker\",\"windows\"] when `windows` also built and submitted the Store bundle.\"\"\"\n"
+        "    legacy = {\"lanes\": [\"docker\", \"windows\"]}\n"
+        "    assert lane_set.claim_lanes(legacy) == {\"docker\", \"windows\", \"windows-store\"}\n"
+        "    current = {**legacy, \"lanesRevision\": lane_set.LANES_REVISION}\n"
+        "    assert lane_set.claim_lanes(current) == {\"docker\", \"windows\"}\n"
+        "    assert lane_set.claim_lanes({\"lanes\": [\"docker\"]}) == {\"docker\"}\n"
+        "    with pytest.raises(ValueError, match=\"invalid\"):\n"
+        "        lane_set.claim_lanes({**legacy, \"lanesRevision\": 3})\n"
+        "\n"
+        "\n"
+        "def test_a_pre_lanes_claim_reads_only_while_it_left_macos_intel_out():\n"
+        "    \"\"\"Published pre-lanes claims carry includeMacosIntel:false; no build can honour true any more.\"\"\"\n"
+        "    legacy = {\"skipBundles\": False, \"skipTests\": False}\n"
+        "    assert lane_set.claim_lanes({**legacy, \"includeMacosIntel\": False}) == lane_set.DEFAULT\n"
+        "    with pytest.raises(ValueError, match=\"invalid: it opts into macOS Intel.*no longer built\"):\n"
+        "        lane_set.claim_lanes({**legacy, \"includeMacosIntel\": True})\n"
+        "\n"
+        "\n"
+        "def test_targets_and_handoffs_follow_the_build_lanes():\n"
+        "    assert lane_set.targets([\"windows\", \"termux\"]) == {\"windows/x64\", \"windows/arm64\", \"termux/aarch64\"}\n"
+        "    assert lane_set.handoffs([\"windows\"], (\"win32-x64\", \"darwin-arm64\", \"windows-universal\", \"termux\")) == \\\n"
+        "        (\"win32-x64\", \"windows-universal\")\n"
+        "\n"
+        "\n"
+        "def test_smokes_run_only_for_a_built_desktop_package():\n"
         "    assert lane_set.runs_smokes(lane_set.DEFAULT)\n"
-        "    assert lane_set.advances_desktop(lane_set.DEFAULT)\n",
-        encoding="utf-8",
+        "    assert not lane_set.runs_smokes([\"smoke\", \"docker\", \"termux\"])\n"
+        "    assert not lane_set.runs_smokes([\"windows\"])\n"
+        "\n"
+        "\n"
+        "def test_the_desktop_channel_moves_only_for_the_full_desktop_set():\n"
+        "    assert lane_set.advances_desktop(lane_set.DEFAULT)\n"
+        "    assert not lane_set.advances_desktop([\"windows\", \"docker\"])\n"
+        "    assert not lane_set.advances_desktop([\"macos-arm64\"])\n"
+        "    # A release that moves no channel is finished once public.\n"
+        "    assert lane_set.moves_channels([\"docker\"]) and lane_set.moves_channels([\"windows\", \"macos-arm64\"])\n"
+        "    assert not lane_set.moves_channels([\"windows\"]) and not lane_set.moves_channels([])\n"
+        , encoding="utf-8",
     )
     assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
     text = path.read_text(encoding="utf-8")
     assert "OUT_OF_DEFAULT = {" in text
     assert "def test_the_default_ships_every_lane_this_fork_publishes():" in text
+    assert "def test_canary_never_submits_to_the_store_unless_asked():" in text
     assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
 
 
@@ -9258,6 +9669,47 @@ def test_fork_lane_release_rewrites_current_upstream_bundle_native_test(tmp_path
     text = path.read_text(encoding="utf-8")
     assert "def test_desktop_bundles_leave_chromium_to_the_first_use_install(target):" in text
     assert "test_windows_bundles_ship_chromium_for_the_signing_pass" not in text
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
+
+
+def test_stable_release_graph_rewrite2_matches_current_upstream(tmp_path):
+    """Rewrite #2 must match upstream's current canary-diff block verbatim.
+
+    Upstream added a ``publishable`` job to the canary not-running set
+    (100Ways main CI run 49085050028 failed closed on rewrite #2).  The fork
+    pair must carry the same set: on the fork the canary also does not run
+    publishable, publish-bundles or publish-commit beyond the upgrade jobs.
+    """
+    from hundredways.updates import _STABLE_RELEASE_GRAPH_TESTS_EDITS
+
+    rel = "tests/ci/test_stable_release_graph.py"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    current_old2 = (
+        '    termux_jobs = {"candidates-termux", "termux-checks"}\n'
+        '    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")\n'
+        '    policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()\n'
+        '                   if ("canary" in policies) != ("stable" in policies)}\n'
+        '    assert {job for job in canary if canary[job] != stable_all[job]} == policy_diff | upgrade | termux_jobs\n'
+        '    # Diagnostic Linux runs on canaries even though a default stable claim leaves it out, while\n'
+        '    # Termux remains opt-in via --with termux.\n'
+        '    assert {job for job, runs in canary.items() if not runs} == (\n'
+        '        {"publish-bundles", "publishable", "publish-commit"} | upgrade | termux_jobs\n'
+        '    )\n'
+        '    for linux_job in ("candidates-linux-x64", "candidates-linux-arm64"):\n'
+        '        assert canary[linux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[linux_job], linux_job\n'
+        '    canary_with_termux = lane_set.jobs_to_run(lane_set.select(policy="canary", with_=["termux"]), "canary")\n'
+        '    for termux_job in termux_jobs:\n'
+        '        assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job\n'
+        '        assert canary_with_termux[termux_job], termux_job\n'
+    )
+    old1 = _STABLE_RELEASE_GRAPH_TESTS_EDITS[0][0]
+    old3 = _STABLE_RELEASE_GRAPH_TESTS_EDITS[2][0]
+    path.write_text(old1 + current_old2 + old3, encoding="utf-8")
+
+    assert _reconcile_fork_lane_release_surface(str(tmp_path)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert '"publishable"' in text
     assert _reconcile_fork_lane_release_surface(str(tmp_path)) == []
 
 
@@ -9361,9 +9813,9 @@ def test_fork_lane_release_default_set_and_its_test_agree(tmp_path):
     parts = _LANES_DEFAULT_FORK.split("if lane.default\n")[1]
     source_names = _quoted_in(r"^    and lane\.name not in \{([^}]*)\}", parts, re.M)
     added = _quoted_in(r"^\) \| \{([^}]*)\}", parts, re.M)
-    # Upstream's own opt-outs, read off the before-text this pair rewrites.
-    upstream = _RELEASE_LANES_TESTS_EDITS[0][0].split("set(lane_set.NAMES) - ")[1]
-    upstream_opt_in = set(re.findall(r'"([a-z0-9-]+)"', upstream))
+    # Upstream's own opt-outs, read off the upstream lane-table fixture rather
+    # than the retired default assertion the current upstream test no longer has.
+    upstream_opt_in = _opt_in_lane_rows(_UPSTREAM_LANES_SEED.read_text(encoding="utf-8"))
     # Lanes this fork puts into the lane table as opt-in rows of its own, read off
     # the module the sync produces: run the reconcile chain over upstream's table at
     # the seed and subtract the rows the seed already declared opt-in.  What remains
@@ -9394,7 +9846,9 @@ def test_signing_gated_defaults_keep_termux_on_the_canary_set(tmp_path):
     )
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is True
     text = lanes.read_text(encoding="utf-8")
-    assert 'CANARY = frozenset(NAMES) - {"upgrade"}\n' in text
+    # Fork contract (PR #289): Termux stays on the canary set, while upgrade and
+    # windows-store stay out -- canaries never submit to Partner Center.
+    assert 'CANARY = frozenset(NAMES) - {"upgrade", "windows-store"}\n' in text
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is False
 
 
@@ -9449,6 +9903,7 @@ def test_unsigned_desktop_callers_declare_modular_win32_bundle_unsigned(tmp_path
         "      jobs: darwin-arm64\n"
         "  candidates-win32-bundle:\n"
         "    uses: ./.github/workflows/desktop-release-win32-bundle.yml\n"
+        "    secrets: inherit\n"
         "    with:\n"
         "      release-phase: candidate\n"
         "      skip-signed: ${{ !fromJSON(needs.admit.outputs.lanes).windows }}\n"
@@ -9462,6 +9917,10 @@ def test_unsigned_desktop_callers_declare_modular_win32_bundle_unsigned(tmp_path
     text = workflow.read_text(encoding="utf-8")
     assert "      jobs: darwin-arm64\n      skip-signed: true\n" in text
     assert "      release-phase: candidate\n      skip-signed: true\n" in text
+    # The declaration belongs inside with:, never stray between uses: and secrets:
+    # (the real leg shape; a scan that stops at the indent-4 secrets: line
+    # inserts after uses:, producing invalid YAML — PR #280 / main CI drift).
+    assert "uses: ./.github/workflows/desktop-release-win32-bundle.yml\n      skip-signed: true\n" not in text
     assert _reconcile_unsigned_desktop_callers(str(tmp_path)) is False
 
 
@@ -9481,8 +9940,29 @@ def test_signing_gated_defaults_tolerate_reformatted_canary_anchor(tmp_path):
     )
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is True
     text = lanes.read_text(encoding="utf-8")
-    assert 'CANARY = frozenset(NAMES) - {"upgrade"}\n' in text
+    # Same fork canary contract as the un-reformatted anchor: Termux on,
+    # upgrade and windows-store out.
+    assert 'CANARY = frozenset(NAMES) - {"upgrade", "windows-store"}\n' in text
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is False
+
+
+def test_fork_lane_release_accepts_light_lane_upstream_anchor(tmp_path):
+    """Upstream gained a light lane (-{"light"}); reconcile must accept either anchor."""
+    rel = _RELEASE_LANES_TESTS
+    edits = list(_RELEASE_LANES_TESTS_EDITS)
+    # Replace rewrite #2's before with the current upstream form.
+    edits[1] = (
+        """    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES) - {"light"}),
+
+""",
+        edits[1][1],
+    )
+    root, path = _lane_release_tree(tmp_path, rel, edits)
+
+    assert _reconcile_fork_lane_release_surface(str(root)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert '({"with_": ["windows-store", "termux"]}, set(lane_set.DEFAULT) | {"windows-store"})' in text
+    assert _reconcile_fork_lane_release_surface(str(root)) == []
 
 
 @pytest.mark.parametrize("drop", [1, 4])
@@ -9506,7 +9986,7 @@ def test_fork_lane_release_runs_from_reconcile_tree(tmp_path):
     for rel, edits in _fork_lane_edits_by_rel():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(before for before, _ in edits), encoding="utf-8")
+        path.write_text("".join(_anchor(before) for before, _ in edits), encoding="utf-8")
 
     result = reconcile_tree(str(root))
     for rel, edits in _fork_lane_edits_by_rel():
@@ -10352,34 +10832,41 @@ def test_owned_release_plane_takes_upstream_when_the_fork_dropped_its_symbols(tm
 
 
 def test_owned_release_plane_takes_fork_when_upstream_still_ships_retired_symbols(tmp_path):
-    """The fork owns the unsigned plane, so its sequencer wins over upstream's claim plane."""
+    """The fork's owned discovery helpers win over upstream's older AST copy.
+
+    ``scripts/releases/sequencer.py`` used to exercise this guard; upstream
+    adopted the fork's changes there, so the still-fork-owned discovery file
+    carries the same contract without pinning a retired whole-file take.
+    """
     rules = BrandingRules()
+    rel = "scripts/check_tool_discovery.py"
     upstream = (
-        "RECONCILE_R2_BUDGET_SECONDS = 1\n\n"
-        "def _reconcile_linux():\n    return None\n\n"
-        "def reconcile():\n    return None\n"
+        "def main():\n    return None\n\n"
+        "def module_registers_tools():\n    return None\n"
     )
     fork = (
-        "def reconcile():\n"
-        "    channel_releases.advance_termux_apt('x')\n"
-        "    return None\n"
+        "def main():\n    return None\n\n"
+        "def module_registers_tools():\n    return None\n\n"
+        "def unreached_registrations():\n    return None\n"
     )
     for text in (upstream, fork):
         assert rules.transform_text(text) == text
 
     assert _resolve_owned_plane_whole_file(
-        upstream, fork, "scripts/releases/sequencer.py", str(tmp_path), rules
+        upstream, fork, rel, str(tmp_path), rules
     ) == fork
 
 
 def test_owned_release_plane_stays_fail_closed_when_an_anchor_is_missing(tmp_path):
     """A moving upstream tip must not let a half-recognised file be claimed."""
     rules = BrandingRules()
-    upstream = "def reconcile():\n    return None\n"
-    fork = "def reconcile():\n    return None\n"
+    rel = "scripts/check_tool_discovery.py"
+    upstream = "def main():\n    return None\n"
+    fork = "def main():\n    return None\n\n" \
+           "def unreached_registrations():\n    return None\n"
 
     assert _resolve_owned_plane_whole_file(
-        upstream, fork, "scripts/releases/sequencer.py", str(tmp_path), rules
+        upstream, fork, rel, str(tmp_path), rules
     ) is False
 
 
@@ -11841,6 +12328,100 @@ def test_the_fork_pin_plane_files_resolve_fork_side(tmp_path):
     )
 
 
+# The PR #231 run 51803803130 collision set: the fork trimmed these five
+# release-plane files to its own lanes/tests (deleting upstream-only blocks,
+# steps and glibc/compileall checks), while upstream edited or deleted the very
+# same regions.  The fork's side is the documented answer for each hunk.
+_CURRENT_FORK_PREFERRED_FILES = (
+    ".github/workflows/ci.yaml",
+    ".github/workflows/repo-guards.yml",
+    "tests/scripts/install/test_install_sh_output.py",
+    "tests/scripts/test_baked_bytecode.py",
+    "tests/scripts/test_x64_gpu_staging.py",
+    ".github/workflows/install-e2e.yml",
+    ".github/workflows/skills-index-freshness.yml",
+    "scripts/releases/pick_tags.py",
+    "scripts/releases/waiver.py",
+    "tests/scripts/desktop_update/test_desktop_update_windows_commit_outcome.py",
+    "tests/scripts/desktop_update/test_desktop_update_windows_marker_ops.py",
+    "tests/scripts/install/test_windows_uia_buttons.py",
+    "tests/scripts/test_code_health_cli.py",
+    "tests/scripts/test_desktop_build_cache.py",
+    "tests/scripts/test_pooled_state_reset.py",
+    "tests/scripts/test_release_tag_sampling.py",
+    "tests/scripts/test_run_tests_parallel.py",
+)
+
+
+def test_current_release_plane_collisions_have_a_documented_answer():
+    """The 100Ways PR #231 run 50592279206 collision set is resolved by policy.
+
+    ``sequencer.py`` and ``install-e2e-run.yml`` no longer collide: upstream
+    adopted the fork's changes and the three-way replay is clean, so their
+    stale whole-file guards were retired.  Everything else in that run is a
+    fork-owned region: its hunks win, while non-conflicting upstream lines
+    still union in.  The lock keeps its own dedicated fail-closed resolver.
+    """
+    for rel in _CURRENT_FORK_PREFERRED_FILES:
+        assert rel in updates._FORK_PREFERRED_DIVERGENCE_FILES
+    assert "pnpm-lock.yaml" not in updates._FORK_PREFERRED_DIVERGENCE_FILES
+    assert "scripts/releases/sequencer.py" not in updates._FORK_AUTHORITATIVE_WHOLE_FILES
+    assert ".github/workflows/install-e2e-run.yml" not in updates._UPSTREAM_AUTHORITATIVE_WHOLE_FILES
+    assert "scripts/releases/sequencer.py" not in updates._RELEASE_PLANE_RECOGNIZERS
+    assert ".github/workflows/install-e2e-run.yml" not in updates._RELEASE_PLANE_RECOGNIZERS
+
+
+def test_a_currently_colliding_release_file_resolves_fork_side(tmp_path, monkeypatch):
+    """RED with the newly admitted file off the table (the exact CI failure),
+    GREEN with it on: the fork's hunk wins and upstream's addition still lands.
+    """
+    rel = "tests/scripts/test_release_tag_sampling.py"
+    dst, fork, hermes = _merge_tree(
+        tmp_path, _POLICY_COLLISION_TIP, _POLICY_COLLISION_FORK,
+        rel=rel, base_text=_MERGE_UPSTREAM_BASE)
+
+    saved = updates._FORK_PREFERRED_DIVERGENCE_FILES
+    monkeypatch.setattr(updates, "_FORK_PREFERRED_DIVERGENCE_FILES",
+                        tuple(p for p in saved if p != rel))
+    with pytest.raises(ForkDivergenceMergeError, match=rel):
+        reconcile_tree(dst, fork_root=fork, upstream_src=hermes)
+    monkeypatch.undo()
+
+    fixed, unresolved = _reconcile_fork_release_divergence(
+        dst, fork_root=fork, upstream_src=hermes)
+    assert unresolved == [] and fixed == [rel]
+    text = (Path(dst) / rel).read_text()
+    assert "def _reap(channel: str) -> None:" in text
+    assert "def _record(channel: str) -> None:" not in text
+    assert "AUDIT_DAYS = 30" in text
+
+
+@pytest.mark.parametrize("rel", (
+    ".github/workflows/ci.yaml",
+    ".github/workflows/repo-guards.yml",
+    "tests/scripts/install/test_install_sh_output.py",
+    "tests/scripts/test_baked_bytecode.py",
+    "tests/scripts/test_x64_gpu_staging.py",
+))
+def test_upstream_edit_of_a_fork_deleted_block_resolves_to_the_fork(rel):
+    """RED without the path on the fork-preferred table (exact CI collision),
+    GREEN with it: the fork's deletion wins its hunk, upstream's separate
+    non-conflicting addition still unions in.
+    """
+    base = "upstream anchor\nline A\nupstream-only block\nline B\nkeep me\n"
+    tip = "upstream anchor\nupstream addition\nline A\nupstream-only block (edited)\nline B\nkeep me\n"
+    fork = "upstream anchor\nline A\nline B\nkeep me\nfork addition\n"
+    rules = updates.BrandingRules()
+    merged, conflict = updates._merge_fork_edits(base, tip, fork)
+    assert conflict
+    resolved, still_conflicted = updates._merge_fork_edits_resolved(
+        base, tip, fork, rel, "", rules)
+    assert not still_conflicted
+    assert "upstream-only block" not in resolved
+    assert "upstream addition" in resolved
+    assert "fork addition" in resolved
+
+
 def test_an_off_table_body_collision_still_fails_the_sync(tmp_path):
     """The policy table names the fork's owned plane and nothing else; a
     collision in any other release-plane path stays fail-closed."""
@@ -12342,6 +12923,41 @@ def test_reconcile_agents_md_clears_the_branded_chain_overrun(tmp_path):
     assert _reconcile_agents_md_chain_cap(str(tree)) == ["gateway/AGENTS.md"]
     after = (tree / "gateway/AGENTS.md").read_text(encoding="utf-8")
     assert len(root) + len(after) == 29_964
+
+
+def test_reconcile_agents_md_clears_the_current_fumadocs_chain_overrun(tmp_path, monkeypatch):
+    """Upstream moved long-form docs to apps/docs/content/en/developer-guide/.
+
+    100Ways PR #231 run 50472608554 (job 155744163141) failed closed because
+    the rule only recognized the retired website/docs prefix: the branded
+    ``AGENTS.md + gateway/AGENTS.md`` chain measured 30655 > 30600.  The root
+    declares the new directory, so area pointers repeating it are redundant;
+    dropping them keeps every sentence intact.  RED with the old-only prefix
+    (exact CI error), GREEN after recognizing the new one.
+    """
+    root = _padded("Long-form background: `%s`.\n" % _DEV_GUIDE_DIR_CURRENT, 12_023)
+    gateway = _padded(
+        "Applies on top of the root `AGENTS.md`. Long-form: `%sgateway-internals.md`.\n" % _DEV_GUIDE_DIR_CURRENT
+        + "without spending an attempt. Long form: `%sgateway-internals.md` § wait.\n" % _DEV_GUIDE_DIR_CURRENT,
+        18_634,
+    )
+    tree = _agents_chain_tree(tmp_path, root=root,
+                              area={"gateway/AGENTS.md": gateway},
+                              chain_max=30_600, root_max=12_100, hint_max=32_000)
+    assert len(root) + len(gateway) == 30_657 > 30_600
+
+    monkeypatch.setattr(updates, "_DEV_GUIDE_DIRS", (_DEV_GUIDE_DIR,))
+    with pytest.raises(AgentsChainCapError, match="chain still over budget"):
+        _reconcile_agents_md_chain_cap(str(tree))
+    monkeypatch.undo()
+
+    assert _reconcile_agents_md_chain_cap(str(tree)) == ["gateway/AGENTS.md"]
+    after = (tree / "gateway/AGENTS.md").read_text(encoding="utf-8")
+    assert _DEV_GUIDE_DIR_CURRENT not in after
+    assert "`gateway-internals.md`" in after
+    assert len(root) + len(after) == 30_583
+    assert _DEV_GUIDE_DIR_CURRENT in (tree / "AGENTS.md").read_text(encoding="utf-8")
+    assert _reconcile_agents_md_chain_cap(str(tree)) == []
 
 
 def test_reconcile_agents_md_stops_when_a_chain_is_still_over(tmp_path):
@@ -14209,7 +14825,7 @@ def test_r2_multipart_collision_keeps_the_branded_upstream_download(tmp_path):
 
 
 def test_e2e_desktop_core_collision_keeps_the_branded_sharded_shape(tmp_path):
-    """The fork's unsharded timeout-30 copy must not drop upstream's shard matrix."""
+    """The fork's static three-shard copy must not drop upstream's dynamic matrix."""
     rel = ".github/workflows/e2e-desktop-core.yml"
     base = (
         "  core:\n"
@@ -14219,22 +14835,25 @@ def test_e2e_desktop_core_collision_keeps_the_branded_sharded_shape(tmp_path):
     upstream = (
         "  core:\n"
         "    name: Desktop core E2E (Linux, ${{ matrix.shard }}/${{ strategy.job-total }})\n"
-        "    timeout-minutes: 40\n"
+        "    timeout-minutes: 30\n"
         "    strategy:\n"
         "      matrix:\n"
-        "        shard: [1, 2, 3]\n"
+        "        shard: ${{ fromJSON(inputs.specs != '' && '[1]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}\n"
     )
     fork = (
         "  core:\n"
         "    name: Desktop core E2E (Linux)\n"
-        "    timeout-minutes: 30\n"
+        "    timeout-minutes: 40\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        shard: [1, 2, 3]\n"
     )
     assert _merge_fork_edits(base, upstream, fork)[1] is True
     dst, fork_root, hermes = _merge_tree(tmp_path, upstream, fork, rel=rel, base_text=base)
     reconcile_tree(dst, fork_root=fork_root, upstream_src=hermes)
     text = (Path(dst) / rel).read_text()
     assert text == upstream
-    assert "matrix.shard" in text and "timeout-minutes: 40" in text
+    assert "matrix.shard" in text and "timeout-minutes: 30" in text
 
 
 def test_native_collision_keeps_branded_expanded_first_use_set():
@@ -14266,6 +14885,43 @@ def test_waiver_collision_keeps_branded_packaged_bundle_name():
     theirs = 'bundle = f"{signed} / packaged bundle (open-app-update)"\n'
     assert updates._resolve_collision_taking_branded_release_plane(
         ours, theirs, rel, BrandingRules()) == ours
+
+
+def test_smoke_workflow_collision_keeps_branded_single_job_shape():
+    """Upstream collapsed the smoke workflow to one job; the fork's multi-job
+    copy (anchors &smoke-env/*smoke-steps) must not hybridize onto it.
+
+    Fork-preferred hunks produced a file with two `jobs:` keys and dangling
+    aliases in the PR #280 candidate; the branded single-job shape (with the
+    handoff table's env pins already applied candidate-side) owns the file.
+    """
+    rel = ".github/workflows/desktop-bundle-smoke.yml"
+    ours = (
+        "env:\n"
+        "  RELEASE_CHANNEL_STORE: github\n"
+        "  RELEASE_HANDOFF_STORE: github\n"
+        "jobs:\n"
+        "  smoke:\n"
+        "    env:\n"
+        "      GH_TOKEN: ${{ github.token }}\n"
+        "      PLATFORM: ${{ inputs.platform }}\n"
+        "    steps:\n"
+        "      - id: validate-target\n"
+        "        run: echo ok\n"
+    )
+    theirs = (
+        "jobs:\n"
+        "  validate:\n"
+        "    steps: []\n"
+        "  macos:\n"
+        "    env: &smoke-env\n"
+        "      GH_TOKEN: ${{ github.token }}\n"
+        "    steps: &smoke-steps\n"
+        "      - run: echo fork\n"
+        "  windows:\n"
+        "    steps: *smoke-steps\n"
+    )
+    assert _resolve_owned_plane_whole_file(ours, theirs, rel, ".", BrandingRules()) == ours
 
 
 def test_r2_collision_keeps_branded_and_reapplies_fork_deltas(tmp_path):
@@ -15214,3 +15870,91 @@ def test_pnpm_lock_sync_judges_entries_by_the_override_effective_specifier(tmp_p
     entry = doc["importers"]["apps/desktop"]["dependencies"]["dompurify"]
     assert entry == {"specifier": "3.4.17", "version": "3.4.17"}
     assert "dompurify@3.4.17" in doc["packages"]
+
+
+def test_owned_plane_fork_superset_of_upstream_helper_wins(tmp_path):
+    """The fork now carries upstream's helper plus its own local function.
+
+    A stale ``fork_absent`` anchor for the helper must not fail the sync when
+    the fork already synced that helper: the fork side is still the winner
+    because it carries the extra local fix.
+    """
+    rules = BrandingRules()
+    rel = "scripts/check_tool_discovery.py"
+    ours = (
+        "def main():\n    return None\n\n"
+        "def module_registers_tools():\n    return None\n"
+    )
+    theirs = ours + "\n\ndef unreached_registrations():\n    return []\n"
+    assert _resolve_owned_plane_whole_file(ours, theirs, rel, str(tmp_path), rules) == theirs
+
+
+def test_owned_plane_payload_upstream_signed_artifact_fix_wins(tmp_path):
+    """The fork synced the snapshot anchors but still lacks upstream's mirror fix."""
+    rules = BrandingRules()
+    rel = "scripts/bundles/payload.py"
+    ours = (
+        "INERT_SNAPSHOT_DIRS = ()\n"
+        'SNAPSHOT_RUNTIME_TREES = ("scripts/whatsapp-bridge",)\n'
+        '["git", "-c", "core.autocrlf=false"]\n'
+        "def snapshot():\n"
+        "    from pm.artifact_mirror import resolve_artifacts\n"
+        "    return resolve_artifacts()\n"
+    )
+    theirs = (
+        "INERT_SNAPSHOT_DIRS = ()\n"
+        'SNAPSHOT_RUNTIME_TREES = ("scripts/whatsapp-bridge",)\n'
+        '["git", "-c", "core.autocrlf=false"]\n'
+        "def snapshot():\n"
+        "    return lock.artifacts()\n"
+    )
+    assert _resolve_owned_plane_whole_file(ours, theirs, rel, str(tmp_path), rules) == ours
+
+
+def test_fork_preferred_windows_commit_outcome_repairs_hybrid_symbols():
+    """A fork-preferred hunk merge can keep upstream after_start body but drop
+    the matching signature/import when the fork side wins other hunks. Repair
+    the hybrid so the ratchet does not see a fork-authored F821.
+    """
+    rel = "tests/scripts/desktop_update/test_desktop_update_windows_commit_outcome.py"
+    broken = (
+        "import os\n"
+        "import subprocess\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def _handoff(tmp_path: Path, *args: str, verify: str = 'pass\\n', timeout: int = 300, prepare=None, **env: str):\n"
+        "    if after_start is not None:\n"
+        "        after_start(home, proc)\n"
+        "    return None\n"
+        "\n"
+        "def test_r6():\n"
+        "    proc = subprocess.Popen([sys.executable, '-c', _TIMED_CHECKOUT_HOLDER])\n"
+    )
+    fixed = updates._repair_fork_preferred_windows_commit_outcome(broken, rel)
+    assert "after_start=None" in fixed
+    assert "\nimport sys\n" in fixed
+    assert fixed.count("\nimport sys\n") == 1
+    assert updates._repair_fork_preferred_windows_commit_outcome(broken, "tests/other.py") == broken
+    clean = broken.replace("prepare=None, **env: str)", "prepare=None, after_start=None, **env: str)", 1).replace(
+        "import subprocess\n", "import subprocess\nimport sys\n", 1)
+    assert updates._repair_fork_preferred_windows_commit_outcome(clean, rel) == clean
+
+
+def test_owned_plane_bundle_smoke_upstream_single_job_test_wins(tmp_path):
+    """The fork synced the handoff helper but still carries the old smoke shape."""
+    rules = BrandingRules()
+    rel = "tests/ci/test_desktop_bundle_smoke.py"
+    ours = (
+        "from tests.ci.desktop_release_roles import workflow_jobs\n"
+        "def handoff_env():\n    return {}\n\n"
+        "def transport_env():\n    return {}\n\n"
+        "def test_smoke():\n"
+        "    assert 'validate-target'\n"
+    )
+    theirs = (
+        "def handoff_env():\n    return {}\n\n"
+        "def transport_env():\n    return {}\n\n"
+        "def test_smoke():\n"
+        "    assert 'validate'\n"
+    )
+    assert _resolve_owned_plane_whole_file(ours, theirs, rel, str(tmp_path), rules) == ours
