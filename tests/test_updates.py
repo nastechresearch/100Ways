@@ -15888,6 +15888,35 @@ def test_owned_plane_payload_upstream_signed_artifact_fix_wins(tmp_path):
     assert _resolve_owned_plane_whole_file(ours, theirs, rel, str(tmp_path), rules) == ours
 
 
+def test_fork_preferred_windows_commit_outcome_repairs_hybrid_symbols():
+    """A fork-preferred hunk merge can keep upstream after_start body but drop
+    the matching signature/import when the fork side wins other hunks. Repair
+    the hybrid so the ratchet does not see a fork-authored F821.
+    """
+    rel = "tests/scripts/desktop_update/test_desktop_update_windows_commit_outcome.py"
+    broken = (
+        "import os\n"
+        "import subprocess\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def _handoff(tmp_path: Path, *args: str, verify: str = 'pass\\n', timeout: int = 300, prepare=None, **env: str):\n"
+        "    if after_start is not None:\n"
+        "        after_start(home, proc)\n"
+        "    return None\n"
+        "\n"
+        "def test_r6():\n"
+        "    proc = subprocess.Popen([sys.executable, '-c', _TIMED_CHECKOUT_HOLDER])\n"
+    )
+    fixed = updates._repair_fork_preferred_windows_commit_outcome(broken, rel)
+    assert "after_start=None" in fixed
+    assert "\nimport sys\n" in fixed
+    assert fixed.count("\nimport sys\n") == 1
+    assert updates._repair_fork_preferred_windows_commit_outcome(broken, "tests/other.py") == broken
+    clean = broken.replace("prepare=None, **env: str)", "prepare=None, after_start=None, **env: str)", 1).replace(
+        "import subprocess\n", "import subprocess\nimport sys\n", 1)
+    assert updates._repair_fork_preferred_windows_commit_outcome(clean, rel) == clean
+
+
 def test_owned_plane_bundle_smoke_upstream_single_job_test_wins(tmp_path):
     """The fork synced the handoff helper but still carries the old smoke shape."""
     rules = BrandingRules()

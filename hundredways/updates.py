@@ -15176,6 +15176,39 @@ def _merge_fork_edits(base: str, ours: str, theirs: str) -> tuple[str, bool]:
     return proc.stdout, False
 
 
+
+def _repair_fork_preferred_windows_commit_outcome(merged: str, rel: str) -> str:
+    """Repair the known fork-preferred hybrid in the Windows commit-outcome test.
+
+    Upstream added ``after_start`` plumbing and PMF-01 receipt tests while the
+    fork kept a holder-based R6 wait test that uses ``sys.executable``.  Taking
+    the fork side of each conflict hunk can interleave the two shapes into a
+    hybrid that keeps upstream's ``after_start`` calls / ``sys.executable`` use
+    but drops the matching signature parameter or ``import sys``.  That is a
+    broken merge product (not a fork-authored source regression), so restore the
+    missing symbols without changing either side's chosen test bodies.
+    """
+    if rel != "tests/scripts/desktop_update/test_desktop_update_windows_commit_outcome.py":
+        return merged
+    if "after_start" in merged and "after_start=None" not in merged:
+        for timeout in (300, 150):
+            needle = (
+                f"def _handoff(tmp_path: Path, *args: str, verify: str = 'pass\\n', "
+                f"timeout: int = {timeout}, prepare=None, **env: str):"
+            )
+            if needle in merged:
+                merged = merged.replace(
+                    needle,
+                    needle.replace("prepare=None, **env: str):", "prepare=None, after_start=None, **env: str):"),
+                    1,
+                )
+                break
+    if re.search(r"(?<![\w.])sys\.", merged) and not re.search(r"^import sys\b", merged, re.MULTILINE):
+        if "import subprocess\n" in merged:
+            merged = merged.replace("import subprocess\n", "import subprocess\nimport sys\n", 1)
+        elif "import subprocess\r\n" in merged:
+            merged = merged.replace("import subprocess\r\n", "import subprocess\r\nimport sys\r\n", 1)
+    return merged
 def _merge_fork_edits_resolved(base: str, ours: str, theirs: str, rel: str,
                                upstream_src: str,
                                rules: BrandingRules) -> tuple[str, bool]:
@@ -15195,7 +15228,7 @@ def _merge_fork_edits_resolved(base: str, ours: str, theirs: str, rel: str,
     if rel in _FORK_PREFERRED_DIVERGENCE_FILES:
         resolved, conflicted = _resolve_hunks_taking_fork(merged)
         if not conflicted:
-            return resolved, False
+            return _repair_fork_preferred_windows_commit_outcome(resolved, rel), False
     retry = _retry_from_branded(base, ours, theirs, upstream_src, rel, rules)
     if retry is not None:
         return retry, False
