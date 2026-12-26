@@ -19361,8 +19361,12 @@ _RELEASE_LANES_TESTS_EDITS = (
         "    assert lane_set.select(policy=\"canary\", with_=[\"windows-store\"]) == lane_set.CANARY | {\"windows-store\"}\n",
     ),
     (
-        r'''    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES)),
+        (
+            r'''    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES)),
 ''',
+            r'''    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES) - {"light"}),
+''',
+        ),
         r'''    ({"with_": ["windows-store", "termux"]}, set(lane_set.DEFAULT) | {"windows-store"}),
 ''',
     ),
@@ -20002,12 +20006,14 @@ def _marker_edits(dst: str, rel: str, marker: str, edits, *,
     if text is None or marker in text:
         return False
     for index, (before, after) in enumerate(edits, start=1):
-        if text.count(before) != 1:
+        candidates = before if isinstance(before, (tuple, list)) else (before,)
+        matched = [candidate for candidate in candidates if text.count(candidate) == 1]
+        if len(matched) != 1:
             raise error(
                 f"{rel} no longer matches rewrite #{index} of {rule}, {why}. "
                 f"Re-derive the pairs against upstream's current {rel}, then re-run."
             )
-        text = text.replace(before, after, 1)
+        text = text.replace(matched[0], after, 1)
     _sgl_write(dst, rel, text)
     return True
 

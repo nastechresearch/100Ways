@@ -9318,12 +9318,16 @@ def test_the_edits_under_test_are_the_ones_the_rule_runs():
     assert [(rel, edits) for rel, _, edits in updates._FORK_LANE_RELEASE] == list(_FORK_LANE_EDITS)
 
 
+def _anchor(before):
+    return before[0] if isinstance(before, (tuple, list)) else before
+
+
 def _lane_release_tree(tmp_path, rel, edits):
     """A candidate holding one release file at the exact pre-image of its rewrites."""
     root = tmp_path / "candidate"
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(before for before, _ in edits), encoding="utf-8")
+    path.write_text("".join(_anchor(before) for before, _ in edits), encoding="utf-8")
     return root, path
 
 
@@ -9942,6 +9946,25 @@ def test_signing_gated_defaults_tolerate_reformatted_canary_anchor(tmp_path):
     assert _reconcile_signing_gated_defaults(str(tmp_path)) is False
 
 
+def test_fork_lane_release_accepts_light_lane_upstream_anchor(tmp_path):
+    """Upstream gained a light lane (-{"light"}); reconcile must accept either anchor."""
+    rel = _RELEASE_LANES_TESTS
+    edits = list(_RELEASE_LANES_TESTS_EDITS)
+    # Replace rewrite #2's before with the current upstream form.
+    edits[1] = (
+        """    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES) - {"light"}),
+
+""",
+        edits[1][1],
+    )
+    root, path = _lane_release_tree(tmp_path, rel, edits)
+
+    assert _reconcile_fork_lane_release_surface(str(root)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert '({"with_": ["windows-store", "termux"]}, set(lane_set.DEFAULT) | {"windows-store"})' in text
+    assert _reconcile_fork_lane_release_surface(str(root)) == []
+
+
 @pytest.mark.parametrize("drop", [1, 4])
 def test_fork_lane_release_fails_loudly_when_upstream_moved(tmp_path, drop):
     """A rewrite that stopped matching raises; it never no-ops into a silent red lane."""
@@ -9963,7 +9986,7 @@ def test_fork_lane_release_runs_from_reconcile_tree(tmp_path):
     for rel, edits in _fork_lane_edits_by_rel():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(before for before, _ in edits), encoding="utf-8")
+        path.write_text("".join(_anchor(before) for before, _ in edits), encoding="utf-8")
 
     result = reconcile_tree(str(root))
     for rel, edits in _fork_lane_edits_by_rel():
