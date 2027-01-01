@@ -19647,6 +19647,26 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
         assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job
         assert canary_with_termux[termux_job], termux_job
 ''',
+            r'''    termux_jobs = {"candidates-termux", "termux-checks"}
+    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
+    policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
+                   if ("canary" in policies) != ("stable" in policies)}
+    # Nastech Light has only canary feeds, so stable refuses its lane.
+    assert {job for job in canary if canary[job] != stable_all[job]} == (
+        policy_diff | upgrade | termux_jobs | {"candidates-light"})
+    assert canary["candidates-light"]
+    # Diagnostic Linux runs on canaries even though a default stable claim leaves it out, while
+    # Termux remains opt-in via --with termux.
+    assert {job for job, runs in canary.items() if not runs} == (
+        {"publish-bundles", "publishable", "publish-commit"} | upgrade | termux_jobs
+    )
+    for linux_job in ("candidates-linux-x64", "candidates-linux-arm64"):
+        assert canary[linux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[linux_job], linux_job
+    canary_with_termux = lane_set.jobs_to_run(lane_set.select(policy="canary", with_=["termux"]), "canary")
+    for termux_job in termux_jobs:
+        assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job
+        assert canary_with_termux[termux_job], termux_job
+''',
         ),
         r'''    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
     policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()

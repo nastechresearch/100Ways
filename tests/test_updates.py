@@ -10014,12 +10014,16 @@ def test_fork_stable_release_accepts_light_lane_upstream_anchor(tmp_path):
     assert _reconcile_fork_lane_release_surface(str(root)) == []
 
 
-def test_fork_stable_release_graph_accepts_light_lane_upstream_anchor(tmp_path):
-    """Upstream gained the light lane in the canary-diff test; reconcile rewrite #2 must accept it."""
+@pytest.mark.parametrize("branded", [False, True], ids=["raw", "branded"])
+def test_fork_stable_release_graph_accepts_light_lane_upstream_anchor(tmp_path, branded):
+    """Upstream gained the light lane in the canary-diff test; reconcile rewrite #2 must accept it.
+
+    ``brand_tree`` rewrites the ``Hermes Light`` comment before reconcile runs, so
+    the candidate anchors must cover both the raw upstream and branded forms.
+    """
     rel = _STABLE_RELEASE_GRAPH_TESTS
     edits = list(_STABLE_RELEASE_GRAPH_TESTS_EDITS)
-    edits[1] = (
-        r'''    termux_jobs = {"candidates-termux", "termux-checks"}
+    current = r'''    termux_jobs = {"candidates-termux", "termux-checks"}
     stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
     policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
                    if ("canary" in policies) != ("stable" in policies)}
@@ -10038,9 +10042,10 @@ def test_fork_stable_release_graph_accepts_light_lane_upstream_anchor(tmp_path):
     for termux_job in termux_jobs:
         assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job
         assert canary_with_termux[termux_job], termux_job
-''',
-        edits[1][1],
-    )
+'''
+    if branded:
+        current = current.replace("# Hermes Light has only canary feeds", "# Nastech Light has only canary feeds")
+    edits[1] = (current, edits[1][1])
     root, path = _lane_release_tree(tmp_path, rel, edits)
 
     assert _reconcile_fork_lane_release_surface(str(root)) == [rel]
