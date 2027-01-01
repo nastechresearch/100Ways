@@ -10014,6 +10014,92 @@ def test_fork_stable_release_accepts_light_lane_upstream_anchor(tmp_path):
     assert _reconcile_fork_lane_release_surface(str(root)) == []
 
 
+def test_fork_stable_release_graph_accepts_light_lane_upstream_anchor(tmp_path):
+    """Upstream gained the light lane in the canary-diff test; reconcile rewrite #2 must accept it."""
+    rel = _STABLE_RELEASE_GRAPH_TESTS
+    edits = list(_STABLE_RELEASE_GRAPH_TESTS_EDITS)
+    edits[1] = (
+        r'''    termux_jobs = {"candidates-termux", "termux-checks"}
+    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
+    policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
+                   if ("canary" in policies) != ("stable" in policies)}
+    # Hermes Light has only canary feeds, so stable refuses its lane.
+    assert {job for job in canary if canary[job] != stable_all[job]} == (
+        policy_diff | upgrade | termux_jobs | {"candidates-light"})
+    assert canary["candidates-light"]
+    # Diagnostic Linux runs on canaries even though a default stable claim leaves it out, while
+    # Termux remains opt-in via --with termux.
+    assert {job for job, runs in canary.items() if not runs} == (
+        {"publish-bundles", "publishable", "publish-commit"} | upgrade | termux_jobs
+    )
+    for linux_job in ("candidates-linux-x64", "candidates-linux-arm64"):
+        assert canary[linux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[linux_job], linux_job
+    canary_with_termux = lane_set.jobs_to_run(lane_set.select(policy="canary", with_=["termux"]), "canary")
+    for termux_job in termux_jobs:
+        assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job
+        assert canary_with_termux[termux_job], termux_job
+''',
+        edits[1][1],
+    )
+    root, path = _lane_release_tree(tmp_path, rel, edits)
+
+    assert _reconcile_fork_lane_release_surface(str(root)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "assert {job for job in canary if canary[job] != stable_all[job]} == policy_diff | upgrade\n" in text
+    assert "candidates-light" not in text
+    assert _reconcile_fork_lane_release_surface(str(root)) == []
+
+
+def test_bundle_native_accepts_signed_download_upstream_anchor(tmp_path):
+    """Upstream replaced the Windows signing-pass bundle test; keep rewrite #1 matching either form."""
+    rel = _BUNDLE_NATIVE_TESTS
+    edits = list(_BUNDLE_NATIVE_TESTS_EDITS)
+    edits[0] = (
+        r'''@pytest.mark.parametrize("target", ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"])
+def test_macos_and_linux_bundles_leave_chromium_to_the_first_use_install(target):
+    """macOS and Linux bundles leave Chromium to browser.launcher's first-use install into the writable store."""
+    bundled = native._bundle_package_names(target)
+    assert "chromium" not in bundled
+    assert {"python", "uv"} <= set(bundled)
+
+
+@pytest.mark.parametrize("target", ["win32-x64", "win32-arm64"])
+def test_windows_bundles_leave_chromium_out_only_when_its_signed_download_exists(target, tmp_path, monkeypatch):
+    """Smart App Control blocks PM's unsigned Chrome for Testing download, so a Windows bundle drops Chromium
+    only while PM would fetch the signed copy; otherwise the bundle's signing pass signs a bundled one."""
+    from pm import artifact_mirror
+    from pm.lock import Lockfile
+    from scripts.ci.sign_pm_inputs import signable_windows_pins
+
+    root = Path(__file__).resolve().parents[2]
+    [pin] = Lockfile(root / "pm/lock.json").artifacts("chromium", target)
+    manifest = tmp_path / "signed-artifacts.json"
+    monkeypatch.setattr(artifact_mirror, "SIGNED_ARTIFACTS_PATH", manifest)
+
+    manifest.write_text(json.dumps({"schema": 1, "win32": {"a" * 64: "b" * 64}}), encoding="utf-8")
+    bundled = native._bundle_package_names(target)
+    assert "chromium" in bundled
+    assert {"python", "uv"} <= set(bundled)
+
+    manifest.write_text(json.dumps({"schema": 1, "win32": {pin["sha256"]: "b" * 64}}), encoding="utf-8")
+    bundled = native._bundle_package_names(target)
+    assert "chromium" not in bundled
+    assert {"python", "uv"} <= set(bundled)
+    assert pin["sha256"] in {signed.sha256 for signed in signable_windows_pins(root)}
+
+
+''',
+        edits[0][1],
+    )
+    root, path = _lane_release_tree(tmp_path, rel, edits)
+
+    assert _reconcile_fork_lane_release_surface(str(root)) == [rel]
+    text = path.read_text(encoding="utf-8")
+    assert "def test_desktop_bundles_leave_chromium_to_the_first_use_install(target):" in text
+    assert "test_windows_bundles_leave_chromium_out_only_when_its_signed_download_exists" not in text
+    assert _reconcile_fork_lane_release_surface(str(root)) == []
+
+
 @pytest.mark.parametrize("drop", [1, 4])
 def test_fork_lane_release_fails_loudly_when_upstream_moved(tmp_path, drop):
     """A rewrite that stopped matching raises; it never no-ops into a silent red lane."""

@@ -19609,7 +19609,8 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
         assert jobs[name]["with"]["skip-store"] == store_off, name
 ''',
     ),    (
-        r'''    termux_jobs = {"candidates-termux", "termux-checks"}
+        (
+            r'''    termux_jobs = {"candidates-termux", "termux-checks"}
     stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
     policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
                    if ("canary" in policies) != ("stable" in policies)}
@@ -19626,6 +19627,27 @@ _STABLE_RELEASE_GRAPH_TESTS_EDITS = (
         assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job
         assert canary_with_termux[termux_job], termux_job
 ''',
+            r'''    termux_jobs = {"candidates-termux", "termux-checks"}
+    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
+    policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
+                   if ("canary" in policies) != ("stable" in policies)}
+    # Hermes Light has only canary feeds, so stable refuses its lane.
+    assert {job for job in canary if canary[job] != stable_all[job]} == (
+        policy_diff | upgrade | termux_jobs | {"candidates-light"})
+    assert canary["candidates-light"]
+    # Diagnostic Linux runs on canaries even though a default stable claim leaves it out, while
+    # Termux remains opt-in via --with termux.
+    assert {job for job, runs in canary.items() if not runs} == (
+        {"publish-bundles", "publishable", "publish-commit"} | upgrade | termux_jobs
+    )
+    for linux_job in ("candidates-linux-x64", "candidates-linux-arm64"):
+        assert canary[linux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[linux_job], linux_job
+    canary_with_termux = lane_set.jobs_to_run(lane_set.select(policy="canary", with_=["termux"]), "canary")
+    for termux_job in termux_jobs:
+        assert not canary[termux_job] and not lane_set.jobs_to_run(lane_set.DEFAULT)[termux_job], termux_job
+        assert canary_with_termux[termux_job], termux_job
+''',
+        ),
         r'''    stable_all = lane_set.jobs_to_run(lane_set.NAMES, "stable")
     policy_diff = {job for job, policies in lane_set.POLICY_JOBS.items()
                    if ("canary" in policies) != ("stable" in policies)}
@@ -19961,7 +19983,10 @@ _BUNDLE_NATIVE_TESTS = "tests/scripts/test_bundle_native.py"
 _BUNDLE_NATIVE_TESTS_MARK = 'def test_desktop_bundles_leave_chromium_to_the_first_use_install('
 _BUNDLE_NATIVE_TESTS_EDITS = (
     (
-        '@pytest.mark.parametrize("target", ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"])\ndef test_macos_and_linux_bundles_leave_chromium_to_the_first_use_install(target):\n    """macOS and Linux bundles leave Chromium to browser.launcher\'s first-use install into the writable store."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)\n\n\n@pytest.mark.parametrize("target", ["win32-x64", "win32-arm64"])\ndef test_windows_bundles_ship_chromium_for_the_signing_pass(target):\n    """Smart App Control blocks PM\'s unsigned Chrome for Testing download, so Windows bundles carry Chromium\n    in the payload store, where the bundle\'s signing pass signs every .exe and .dll."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" in bundled\n    assert {"python", "uv"} <= set(bundled)',
+        (
+            '@pytest.mark.parametrize("target", ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"])\ndef test_macos_and_linux_bundles_leave_chromium_to_the_first_use_install(target):\n    """macOS and Linux bundles leave Chromium to browser.launcher\'s first-use install into the writable store."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)\n\n\n@pytest.mark.parametrize("target", ["win32-x64", "win32-arm64"])\ndef test_windows_bundles_ship_chromium_for_the_signing_pass(target):\n    """Smart App Control blocks PM\'s unsigned Chrome for Testing download, so Windows bundles carry Chromium\n    in the payload store, where the bundle\'s signing pass signs every .exe and .dll."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" in bundled\n    assert {"python", "uv"} <= set(bundled)',
+            '@pytest.mark.parametrize("target", ["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"])\ndef test_macos_and_linux_bundles_leave_chromium_to_the_first_use_install(target):\n    """macOS and Linux bundles leave Chromium to browser.launcher\'s first-use install into the writable store."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)\n\n\n@pytest.mark.parametrize("target", ["win32-x64", "win32-arm64"])\ndef test_windows_bundles_leave_chromium_out_only_when_its_signed_download_exists(target, tmp_path, monkeypatch):\n    """Smart App Control blocks PM\'s unsigned Chrome for Testing download, so a Windows bundle drops Chromium\n    only while PM would fetch the signed copy; otherwise the bundle\'s signing pass signs a bundled one."""\n    from pm import artifact_mirror\n    from pm.lock import Lockfile\n    from scripts.ci.sign_pm_inputs import signable_windows_pins\n\n    root = Path(__file__).resolve().parents[2]\n    [pin] = Lockfile(root / "pm/lock.json").artifacts("chromium", target)\n    manifest = tmp_path / "signed-artifacts.json"\n    monkeypatch.setattr(artifact_mirror, "SIGNED_ARTIFACTS_PATH", manifest)\n\n    manifest.write_text(json.dumps({"schema": 1, "win32": {"a" * 64: "b" * 64}}), encoding="utf-8")\n    bundled = native._bundle_package_names(target)\n    assert "chromium" in bundled\n    assert {"python", "uv"} <= set(bundled)\n\n    manifest.write_text(json.dumps({"schema": 1, "win32": {pin["sha256"]: "b" * 64}}), encoding="utf-8")\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)\n    assert pin["sha256"] in {signed.sha256 for signed in signable_windows_pins(root)}\n\n\n',
+        ),
         '@pytest.mark.parametrize("target", [\n    "darwin-arm64",\n    "darwin-x64",\n    "win32-x64",\n    "win32-arm64",\n    "linux-x64",\n    "linux-arm64",\n])\ndef test_desktop_bundles_leave_chromium_to_the_first_use_install(target):\n    """Every desktop bundle leaves Chromium to browser.launcher\'s first-use install into the writable store."""\n    bundled = native._bundle_package_names(target)\n    assert "chromium" not in bundled\n    assert {"python", "uv"} <= set(bundled)',
     ),
 )
