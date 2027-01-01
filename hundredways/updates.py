@@ -19461,7 +19461,8 @@ LEGACY_DEFAULT = frozenset(set(lane_set.NAMES) - {"termux"})
 ''',
     ),
     (
-        r'''def test_a_default_claim_builds_no_termux_and_lanes_restore_it(
+        (
+            r'''def test_a_default_claim_builds_no_termux_and_lanes_restore_it(
         tmp_path, r2_server, https_origin, monkeypatch):
     from scripts.releases import stable
 
@@ -19482,6 +19483,28 @@ LEGACY_DEFAULT = frozenset(set(lane_set.NAMES) - {"termux"})
     # Only the default groups stage handoffs; the manifest is complete without
     # the Termux row.
 ''',
+            r'''def test_a_default_claim_builds_no_termux_and_lanes_restore_it(
+        tmp_path, r2_server, https_origin, monkeypatch):
+    from scripts.releases import stable
+
+    # A stable release never runs the canary or commit publication jobs.
+    # Light has only canary feeds, so a stable claim never builds it, even asked for every lane.
+    never = {"publish-canary", "publish-commit", "candidates-light"}
+    off = {"candidates-termux", "termux-checks", "candidates-linux-x64", "candidates-linux-arm64", *never}
+    required = ["admit", *lane_set.JOB_LANES]
+    default = stable.gate_expectations(required, lane_set.DEFAULT)
+    assert {name for name, result in default.items() if result == "skipped"} == off
+    everything = stable.gate_expectations(required, lane_set.NAMES)
+    assert {name for name, result in everything.items() if result == "skipped"} == never
+    # A lane that is off removes its jobs even when its test lane is on.
+    assert stable.gate_expectations(["candidates-termux", "termux-checks"],
+                                    lane_set.select(without=["termux"])) == \
+        {"candidates-termux": "skipped", "termux-checks": "skipped"}
+
+    # Only the default groups stage handoffs; the manifest is complete without
+    # the Termux row.
+''',
+        ),
         r'''def test_a_default_claim_ships_unsigned_desktops_and_lanes_restore_them(
         tmp_path, r2_server, https_origin, monkeypatch):
     """NasTech DEFAULT builds every desktop package, unsigned: what still leaves is the

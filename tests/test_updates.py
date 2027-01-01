@@ -9965,6 +9965,55 @@ def test_fork_lane_release_accepts_light_lane_upstream_anchor(tmp_path):
     assert _reconcile_fork_lane_release_surface(str(root)) == []
 
 
+def test_fork_stable_release_accepts_light_lane_upstream_anchor(tmp_path):
+    """Upstream's stable default-claim test gained the light lane; keep rewrite #4 matching."""
+    rel = _STABLE_RELEASE_TESTS
+    edits = list(_STABLE_RELEASE_TESTS_EDITS)
+    # Upstream now skips candidates-light for stable claims, even asking for every lane.
+    edits[3] = (
+        """def test_a_default_claim_builds_no_termux_and_lanes_restore_it(
+        tmp_path, r2_server, https_origin, monkeypatch):
+    from scripts.releases import stable
+
+    # A stable release never runs the canary or commit publication jobs.
+    # Light has only canary feeds, so a stable claim never builds it, even asked for every lane.
+    never = {"publish-canary", "publish-commit", "candidates-light"}
+    off = {"candidates-termux", "termux-checks", "candidates-linux-x64", "candidates-linux-arm64", *never}
+    required = ["admit", *lane_set.JOB_LANES]
+    default = stable.gate_expectations(required, lane_set.DEFAULT)
+    assert {name for name, result in default.items() if result == "skipped"} == off
+    everything = stable.gate_expectations(required, lane_set.NAMES)
+    assert {name for name, result in everything.items() if result == "skipped"} == never
+    # A lane that is off removes its jobs even when its test lane is on.
+    assert stable.gate_expectations(["candidates-termux", "termux-checks"],
+                                    lane_set.select(without=["termux"])) == \\
+        {"candidates-termux": "skipped", "termux-checks": "skipped"}
+
+    # Only the default groups stage handoffs; the manifest is complete without
+    # the Termux row.
+""",
+        edits[3][1],
+    )
+    # This file carries two entries under different markers; hold the pre-image of both.
+    other_edits = next(
+        entry[2] for entry in updates._FORK_LANE_RELEASE
+        if entry[0] == rel and entry[2] is not _STABLE_RELEASE_TESTS_EDITS
+    )
+    root = tmp_path / "candidate"
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(_anchor(before) for before, _ in edits)
+        + "".join(_anchor(before) for before, _ in other_edits),
+        encoding="utf-8",
+    )
+
+    assert rel in _reconcile_fork_lane_release_surface(str(root))
+    text = path.read_text(encoding="utf-8")
+    assert "def test_a_default_claim_ships_unsigned_desktops_and_lanes_restore_them(" in text
+    assert _reconcile_fork_lane_release_surface(str(root)) == []
+
+
 @pytest.mark.parametrize("drop", [1, 4])
 def test_fork_lane_release_fails_loudly_when_upstream_moved(tmp_path, drop):
     """A rewrite that stopped matching raises; it never no-ops into a silent red lane."""
