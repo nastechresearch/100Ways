@@ -860,6 +860,41 @@ def test_free_runner_parallelism_stops_when_the_python_matrix_moves(tmp_path):
     with pytest.raises(FreeRunnerParallelismError, match="neither"):
         _reconcile_free_runner_parallelism(str(candidate))
 
+def test_free_runner_parallelism_rewrites_only_matching_python_slice_when_worker_anchor_is_duplicated(tmp_path):
+    """Upstream quarantine step can carry the same capped worker count.
+
+    After branding caps both upstream worker values to 8, the Python-slice
+    worker anchor is no longer globally unique. The reconcile must rewrite only
+    the worker line that belongs to the matched Python-slice block and leave the
+    quarantined step worker setting untouched.
+    """
+    candidate, wf = _free_runner_workflow_tree(tmp_path, slices=6)
+    path = wf / "tests.yml"
+    text = path.read_text(encoding="utf-8")
+    text = text.replace(
+        "          NASTECH_TEST_WORKERS: 8\n",
+        "          NASTECH_TEST_WORKERS: 8\n"
+        "          NASTECH_TEST_FILE_TIMEOUT: 600\n"
+        "\n"
+        "      - name: Run quarantined Python tests (non-blocking)\n"
+        "        env:\n"
+        "          NASTECH_TEST_WORKERS: 8\n"
+        "          NASTECH_TEST_FILE_TIMEOUT: 600\n",
+        1,
+    )
+    path.write_text(text, encoding="utf-8")
+
+    changed = _reconcile_free_runner_parallelism(str(candidate))
+    assert changed == [".github/workflows/tests.yml"]
+    updated = path.read_text(encoding="utf-8")
+    assert "    name: Run tests (${{ matrix.slice }}/8)\n" in updated
+    assert "        slice: [1, 2, 3, 4, 5, 6, 7, 8]\n" in updated
+    assert "          NASTECH_TEST_SLICE: ${{ matrix.slice }}/8\n" in updated
+    assert "          NASTECH_TEST_WORKERS: 4\n" in updated
+    assert "      - name: Run quarantined Python tests (non-blocking)\n        env:\n          NASTECH_TEST_WORKERS: 8\n" in updated
+    assert _reconcile_free_runner_parallelism(str(candidate)) == []
+
+
 
 def test_free_runner_parallelism_accepts_the_merged_arm64_row(tmp_path):
     """Upstream merged the two arm64 slices into one unsliced native row."""

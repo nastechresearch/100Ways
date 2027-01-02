@@ -20917,14 +20917,44 @@ def _reconcile_free_runner_parallelism(dst: str) -> list[str]:
                     "upstream's current tests.yml; do not raise the probe budgets "
                     "instead.")
             updated = text
-            for old, new in zip(upstream, target):
-                if updated.count(old) != 1:
-                    raise FreeRunnerParallelismError(
-                        f"{rel} has {updated.count(old)} copies of the anchor {old!r}; "
-                        "_reconcile_free_runner_parallelism needs exactly one. "
-                        "Re-derive the eight-slice/one-worker-per-core rule against "
-                        "upstream's current tests.yml.")
-                updated = updated.replace(old, new, 1)
+            for old_marker, new_marker in zip(upstream, target):
+                count = updated.count(old_marker)
+                if count == 1:
+                    updated = updated.replace(old_marker, new_marker, 1)
+                    continue
+                # The worker-count anchor can appear in a later quarantined step
+                # after branding caps both upstream worker values to 8. Only the
+                # occurrence that belongs to the matched Python-slice block (the
+                # one whose slice-env anchor is present) is this rule's target.
+                # The slice-env marker may already have been rewritten to the
+                # target form earlier in this loop.
+                slice_env_old = upstream[2]
+                slice_env_new = target[2]
+                slice_pos = updated.find(slice_env_new)
+                slice_env_len = len(slice_env_new)
+                if slice_pos == -1:
+                    slice_pos = updated.find(slice_env_old)
+                    slice_env_len = len(slice_env_old)
+                if (
+                    count > 1
+                    and old_marker == upstream[3]
+                    and slice_pos != -1
+                ):
+                    # Replace the worker anchor closest after the matched slice env.
+                    search_from = slice_pos + slice_env_len
+                    candidate_pos = updated.find(old_marker, search_from)
+                    if candidate_pos != -1:
+                        updated = (
+                            updated[:candidate_pos]
+                            + new_marker
+                            + updated[candidate_pos + len(old_marker):]
+                        )
+                        continue
+                raise FreeRunnerParallelismError(
+                    f"{rel} has {count} copies of the anchor {old_marker!r}; "
+                    "_reconcile_free_runner_parallelism needs exactly one. "
+                    "Re-derive the eight-slice/one-worker-per-core rule against "
+                    "upstream's current tests.yml.")
             _reconcile_budget_write(dst, rel, updated)
             fixed.append(rel)
 
