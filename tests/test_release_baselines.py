@@ -212,6 +212,70 @@ def test_dispatched_from_reconcile_tree():
     assert "_reconcile_fork_release_baselines" in dispatch
 
 
+CURRENT_PICK_TAGS = '''"""Sample installed release baselines by creation time across version schemes."""
+import argparse
+import json
+import re
+import subprocess
+from pathlib import Path
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, encoding="utf-8", timeout=120)
+
+
+def pick_tags(repo: Path, count: int, candidate: str = "") -> list[str]:
+    if not 1 <= count <= 10:
+        raise ValueError("Tag count must be between one and ten")
+    raw = _git(repo, "ls-remote", "--refs", "--tags", "origin", "v*")
+    tags = [line.split("\\t")[1].removeprefix("refs/tags/") for line in raw.splitlines()]
+    tags = [tag for tag in tags if re.fullmatch(r"v\\d+\\.\\d+\\.\\d+(?:\\.\\d+)?", tag)]
+    if FLOOR_TAG not in tags:
+        raise ValueError(f"Floor release {FLOOR_TAG} is not on origin")
+    wanted = sorted({*tags, *([candidate] if candidate else [])})
+    _git(repo, "fetch", "--quiet", "--no-tags", "origin",
+         *(f"+refs/tags/{tag}:refs/tags/{tag}" for tag in wanted))
+    raw = _git(repo, "for-each-ref", "--sort=creatordate", "--format=%(refname:short) %(*objectname)%(objectname)",
+               *(f"refs/tags/{tag}" for tag in wanted))
+    rows = [line.split(" ", 1) for line in raw.splitlines()]
+    commit = {name: oid[:40] for name, oid in rows}
+    ordered = [name for name, _ in rows]
+    if candidate:
+        cut = ordered.index(candidate) if candidate in ordered else len(ordered)
+        ordered = [tag for tag in ordered[:cut] if commit[tag] != commit[candidate]]
+    ordered = ordered[ordered.index(FLOOR_TAG):] if FLOOR_TAG in ordered else []
+    if not ordered:
+        raise ValueError(f"No release older than {candidate} since {FLOOR_TAG}")
+    if len(ordered) <= count:
+        return ordered
+    if count == 1:
+        return [ordered[-1]]
+    return [ordered[(slot * (len(ordered) - 1) * 2 + count - 1) // ((count - 1) * 2)] for slot in range(count)]
+'''
+
+
+def test_current_upstream_guard_matches_the_fork_filter(tmp_path):
+    """Upstream replaced the empty-tags guard with a floor-tag guard.
+
+    100Ways main CI run 49181946602 / PR #228 job 151377757633 failed closed
+    because ``_PICK_TAGS_ANCHOR`` no longer appeared in the file.  The filter
+    must still be inserted exactly once, ahead of the current guard, and stay a
+    fixed point; the patched file must remain parseable Python.  RED before the
+    dual-anchor change, GREEN after.
+    """
+    path = tmp_path / _PICK_TAGS
+    path.parent.mkdir(parents=True)
+    path.write_text(CURRENT_PICK_TAGS, encoding="utf-8")
+
+    assert updates._reconcile_fork_release_baselines(str(tmp_path)) == [_PICK_TAGS]
+    patched = path.read_text(encoding="utf-8")
+    assert patched.count(_BASELINE_MARK) == 1
+    assert "_fork_baseline" in patched
+    assert updates._PICK_TAGS_ANCHOR_CURRENT in patched
+    ast.parse(patched)
+    assert updates._reconcile_fork_release_baselines(str(tmp_path)) == []
+
+
 def test_injected_python_is_the_form_the_fork_lints_for():
     """Injected lines are linted as fork code, so they have to pass as such.
 

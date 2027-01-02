@@ -309,6 +309,17 @@ def test_reconcile_sets_the_default_lane_set_on_upstreams_lane_table(lane_tree):
     assert {"termux", "docker", "ci", "macos-arm64", "windows"} <= default
 
 
+def test_reconcile_keeps_windows_store_out_of_the_canary_lane_base(lane_tree):
+    """Canaries never submit to Partner Center, and Termux still ships in them."""
+    _reconcile(lane_tree)
+    source = (lane_tree / "scripts" / "releases" / "lanes.py").read_text(encoding="utf-8")
+    namespace: dict = {}
+    exec(compile(source, "lanes.py", "exec"), namespace)
+    assert namespace["CANARY"] == frozenset(namespace["NAMES"]) - {
+        "upgrade", "windows-store"}
+    assert "termux" in namespace["CANARY"]
+
+
 def test_reconcile_leaves_the_lane_table_alone_the_second_time(lane_tree):
     _reconcile(lane_tree)
     assert _reconcile(lane_tree) == []
@@ -940,6 +951,37 @@ def test_every_desktop_caller_leg_declares_the_build_unsigned(tmp_path):
     store_leg = "      skip-store: ${{ !fromJSON(needs.admit.outputs.lanes)['windows-store'] }}\n"
     assert text.count(store_leg) == 3
     assert "      skip-signed: true\n" not in text.split("jobs: termux")[1]
+
+
+def test_a_skip_signed_declared_above_the_jobs_line_is_not_duplicated(tmp_path):
+    """The current caller shape declares skip-signed directly under with:."""
+    body = CALLER_FIXTURE.read_text(encoding="utf-8").replace(
+        "    with:\n"
+        "      tag: ${{ needs.admit.outputs.tag }}\n"
+        "      claim-tag: ${{ needs.admit.outputs.claim-tag }}\n"
+        "      claim-object: ${{ needs.admit.outputs.claim-object }}\n"
+        "      release-phase: candidate\n"
+        "      jobs: darwin-arm64\n"
+        "      skip-tests: ${{ !fromJSON(needs.admit.outputs.lanes).smoke }}\n",
+        "    with:\n"
+        "      skip-signed: true\n"
+        "      tag: ${{ needs.admit.outputs.tag }}\n"
+        "      claim-tag: ${{ needs.admit.outputs.claim-tag }}\n"
+        "      claim-object: ${{ needs.admit.outputs.claim-object }}\n"
+        "      release-phase: candidate\n"
+        "      jobs: darwin-arm64\n"
+        "      skip-tests: ${{ !fromJSON(needs.admit.outputs.lanes).smoke }}\n",
+        1,
+    )
+    dst = _caller_tree(tmp_path, body=body)
+
+    assert _callers(dst) is True
+
+    text = (dst / updates._STABLE_RELEASE_WORKFLOW).read_text(encoding="utf-8")
+    assert text.count("      skip-signed:") == 4
+    assert text.count("      skip-signed: true\n") == 4
+    darwin = text[:text.index("  candidates-win32-arm64:")]
+    assert darwin.count("      skip-signed: true\n") == 1
 
 
 def test_the_unsigned_caller_edits_are_written_once(tmp_path):
